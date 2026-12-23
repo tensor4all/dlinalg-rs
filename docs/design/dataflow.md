@@ -1,6 +1,6 @@
 ## Tile dataflow executor: design
 
-Status: draft, 2026-12-23. Not implemented. Crate: `dlinalg-flow`.
+Status: normal tasks and scoped expansions are implemented in `dlinalg-flow`. Communication and gangs below remain design sketches.
 
 > **Provenance** — Written by AI (model: `claude-opus-5-6`, Claude Code) at the project owner's request. Not yet reviewed by a human.
 
@@ -78,7 +78,7 @@ The barrier is our own, because threadteam's barrier spans the whole team. It sp
 In divide and conquer, the size of the matrix product is known only after deflation. An expansion reserves its position first and submits its contents later.
 
 - It declares **inputs**, whose values it waits for, and a **scope**: the data and chains its children may use.
-- When the inputs are ready, the coordinator calls the closure, which submits the children. They take the reserved position in every access order.
+- The coordinator calls the closure once the inputs and preceding conflicting accesses to the scope have finished. Children take the reserved position in every access order. The executor releases children when the closure returns, so its input guards cannot conflict with child writes, and holds the enclosing reservation until every descendant finishes.
 - A child using anything outside the scope is a programming error and is rejected.
 - An expansion may contain expansions but no gangs (see rule G2).
 
@@ -227,7 +227,7 @@ First version: one lock protecting the two priority queues and the dependency st
 
 Each phase uses small fixed-seed cases and exact checks where section 5 allows it.
 
-Estimated size: 1,500 to 2,000 lines without tests.
+Empty-task timing: **not yet measured**. The Linux evo slot reported the `performance` governor but boost was enabled, so no timing was taken.
 
 ## 13. Open questions
 
