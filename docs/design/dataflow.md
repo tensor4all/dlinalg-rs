@@ -1,6 +1,6 @@
 ## Tile dataflow executor: design
 
-Status: draft, 2026-12-23. Not implemented. Belongs in https://github.com/tensor4all/dlinalg-rs as `docs/design/dataflow.md`; crate `dlinalg-flow`.
+Status: draft, 2026-12-23. Not implemented. Crate: `dlinalg-flow`.
 
 > **Provenance** — Written by AI (model: `claude-opus-5-6`, Claude Code) at the project owner's request. Not yet reviewed by a human.
 
@@ -163,7 +163,7 @@ In each case X finishes, which contradicts a permanent stop.
 
 ### 6.4 Check by search
 
-A small model was searched exhaustively over all schedules of random programs (2 or 3 ranks, 1 to 3 workers, 3 to 7 operations, two chains; script `tile-dataflow-model.py`, about 11 s per row, so the program counts vary between runs):
+A small model was searched exhaustively over all schedules of random programs (2 or 3 ranks, 1 to 3 workers, 3 to 7 operations, two chains; script [`dataflow-model.py`](dataflow-model.py), about 11 s per row, so the program counts vary between runs):
 
 | Rules | Programs | Programs that can deadlock |
 |---|---:|---:|

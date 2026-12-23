@@ -27,12 +27,16 @@ jobs:
         if: matrix.rust == 'stable'
       - run: cargo clippy --locked --workspace --all-targets --profile ci
         if: matrix.rust == 'stable'
+      - run: cargo doc --locked --workspace --no-deps --profile ci
+        env:
+          RUSTDOCFLAGS: '-D warnings'
+      - run: cargo build --locked --workspace --profile ci
       - run: cargo test --locked --workspace --profile ci
       - name: Check executor dependency tree
         run: |
           tree=$(cargo tree --locked -p dlinalg-flow --all-features --prefix none)
           printf '%s\n' "$tree"
-          if grep -qi mpi <<< "$tree"; then exit 1; fi
+          if grep -Eqi '^(rsmpi|mpi)(-sys|-rt)? ' <<< "$tree"; then exit 1; fi
         shell: bash
 
   mpi:
