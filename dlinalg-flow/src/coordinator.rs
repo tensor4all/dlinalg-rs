@@ -225,6 +225,10 @@ fn run_gang_inline<'env>(
 impl<'env> Flow<'_, 'env> {
     /// Non-blocking progress, also used between submissions.
     pub(crate) fn progress(&self) {
+        // Nothing new starts once the run is cancelled.
+        if self.scheduler.lock().panic.is_some() {
+            self.scheduler.unwind();
+        }
         progress(self.scheduler, self.local, self.owner);
         if !self.serial {
             launch(self.scheduler, self.local, self.owner, self.workers);

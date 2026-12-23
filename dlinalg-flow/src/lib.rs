@@ -12,6 +12,8 @@
 //! assert_eq!(answer, 42);
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod chain;
 mod coordinator;
 mod gang;

@@ -3,7 +3,7 @@
 The plan is [issue #1](https://github.com/tensor4all/dlinalg-rs/issues/1); the executor design is in [docs/design/dataflow.md](docs/design/dataflow.md).
 
 - MPI calls run only on the coordinator thread, with `MPI_THREAD_FUNNELED` or better. `dlinalg-flow` has no MPI dependency.
-- `unsafe` is denied except in the coordinator-only cell of `dlinalg-flow` and the MPI adapter of `dlinalg`; never use it in algorithms.
+- `unsafe` is denied except in the MPI adapter of `dlinalg`; `dlinalg-flow` has none. Never use it in algorithms.
 - The library does not create a thread pool. Use the caller's threadteam executor.
 - Port only the CPU path from DLA-Future at `09fe442`. Skip GPU code, HDF5 dumps and the C API. Ported files retain the ETH Zurich copyright and `SPDX-License-Identifier: BSD-3-Clause`, and identify the source file and commit.
 - Support `f32`, `f64`, and their complex counterparts unless stated otherwise. Use `dlinalg-flow` for tasks and colmat for kernels. Kernels inside a task run sequentially.
