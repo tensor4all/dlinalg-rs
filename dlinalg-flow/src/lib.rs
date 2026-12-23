@@ -400,12 +400,13 @@ impl<'env> Flow<'_, 'env> {
             "chain is only available in outer submission"
         );
         let comm = Arc::new(SendWrapper::new(comm));
-        self.scheduler.keep(Box::new(comm.clone()));
-        Chain {
+        let chain = Chain {
             id: self.scheduler.datum_id(),
             owner: self.owner.clone(),
-            comm,
-        }
+            comm: Arc::downgrade(&comm),
+        };
+        self.scheduler.keep(Box::new(comm));
+        chain
     }
 
     /// Submit a communication task.
@@ -461,7 +462,7 @@ impl<'env> Flow<'_, 'env> {
             Use::Shared => chain.shared(),
         };
         reservation.extend(self.accesses(&[chain_access], false, Chains::Scope));
-        let communicator = chain.comm.clone();
+        let communicator = Chain::communicator(&chain.comm);
         let start: coordinator::Start<'env> = Box::new(move |owner| {
             let pending = start(
                 &communicator,

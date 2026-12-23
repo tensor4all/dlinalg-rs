@@ -45,8 +45,8 @@ pub(crate) struct State<'env> {
 pub(crate) struct Scheduler<'env> {
     state: Mutex<State<'env>>,
     changed: Condvar,
-    /// Keeps the communicators alive until the coordinator drops them. Declared
-    /// after `state`, so that closures holding a chain are dropped first.
+    /// The only lasting owners of the communicators, so that they are dropped
+    /// on the coordinator; chain handles hold weak references.
     chains: Mutex<Vec<Box<dyn Send + 'env>>>,
     pub(crate) multi_rank: bool,
     on_fatal: fn(&str) -> !,

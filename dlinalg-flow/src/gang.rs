@@ -236,7 +236,7 @@ impl<'env> Member<'_, 'env> {
                 let (reply, completed) = mpsc::channel();
                 let comm = chain.comm.clone();
                 let request: Request<'env> = Box::new(move || {
-                    let pending = start(&comm)?;
+                    let pending = start(&Chain::communicator(&comm))?;
                     Ok(Box::new(Reply {
                         pending,
                         finish,
@@ -247,7 +247,7 @@ impl<'env> Member<'_, 'env> {
                 completed.recv().map_err(|_| Cancelled)
             }
             Route::Inline { scheduler, others } => {
-                let mut pending = match start(&chain.comm) {
+                let mut pending = match start(&Chain::communicator(&chain.comm)) {
                     Ok(pending) => pending,
                     Err(error) => scheduler.die(Box::new(error)),
                 };

@@ -6,6 +6,7 @@ use common::{After, When, test_pool, timed};
 use dlinalg_flow::{Fatal, Options, Pending, Priority, Use, run};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
@@ -244,6 +245,44 @@ fn gang_width_reads_the_declared_input() {
             );
         });
         assert_eq!(members.load(SeqCst), 3);
+    });
+}
+
+/// A handle may outlive its run. It does not own the communicator, which the
+/// coordinator drops, so dropping the last handle on another thread is safe.
+#[test]
+fn an_escaped_chain_can_be_dropped_on_another_thread() {
+    timed(20, || {
+        for is_serial in [true, false] {
+            let pool = test_pool(2);
+            let mut exec = Exec::new(&pool, 2).unwrap();
+            // `Rc` is not `Send`: it may only be dropped on the coordinator.
+            let communicator = Rc::new(());
+            let mut escaped = None;
+            run(&mut exec, serial(is_serial), |f| {
+                let chain = f.chain(communicator.clone());
+                f.comm(
+                    &chain,
+                    Use::Exclusive,
+                    &[],
+                    |_, _| Ok(After(3)),
+                    |_, _| {},
+                );
+                let member = chain.clone();
+                f.gang(
+                    &[chain.exclusive()],
+                    |_| 1,
+                    move |gang| {
+                        assert_eq!(gang.comm(&member, |_| Ok(After(0)), |_| ()), Ok(()));
+                    },
+                );
+                escaped = Some(chain);
+            });
+            // The run dropped the communicator although a handle is left.
+            assert_eq!(Rc::strong_count(&communicator), 1);
+            let chain = escaped.expect("the submission ran");
+            std::thread::spawn(move || drop(chain)).join().unwrap();
+        }
     });
 }
 

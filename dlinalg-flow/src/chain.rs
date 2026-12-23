@@ -4,7 +4,7 @@ use crate::graph::Id;
 use crate::{Access, Target};
 use send_wrapper::SendWrapper;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// How a communication task uses its chain.
 ///
@@ -21,12 +21,14 @@ pub enum Use {
 
 /// A handle to a communicator owned by the run; see [`Flow::chain`](crate::Flow::chain).
 ///
-/// The handle may be moved to any thread, but the communicator is only ever
-/// accessed (and dropped) by the coordinator.
+/// The handle may be moved to any thread and may outlive the run, but it does
+/// not own the communicator: the coordinator alone accesses it, and drops it
+/// before [`run`](crate::run) ends. Dropping a handle never drops the
+/// communicator.
 pub struct Chain<C> {
     pub(crate) id: Id,
     pub(crate) owner: Arc<()>,
-    pub(crate) comm: Arc<SendWrapper<C>>,
+    pub(crate) comm: Weak<SendWrapper<C>>,
 }
 
 impl<C> Clone for Chain<C> {
@@ -48,6 +50,12 @@ impl<C> fmt::Debug for Chain<C> {
 }
 
 impl<C> Chain<C> {
+    /// The communicator. Coordinator only, after checking that the chain
+    /// belongs to the current run, which holds it until it ends.
+    pub(crate) fn communicator(comm: &Weak<SendWrapper<C>>) -> Arc<SendWrapper<C>> {
+        comm.upgrade().expect("the run holds its communicators")
+    }
+
     fn access(&self, write: bool) -> Access<'_> {
         Access {
             id: self.id,
