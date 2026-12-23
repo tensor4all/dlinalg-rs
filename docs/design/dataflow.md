@@ -253,7 +253,13 @@ Empty-task timing was measured at `fc64705d` ([PR #18 timing comment](https://gi
 
 The [second campaign](https://github.com/tensor4all/dlinalg-rs/pull/18#issuecomment-8002484254) (jobs 1749–1756) repeated the measurement at the same commit and agreed within 0.2–3.3% per cell. Empty-task cost rises with thread count due to coordinator hand-off, and expansions cost about 2.3–2.8× as much as normal tasks at the same thread count, except at four threads where they cost about 3.1× as much.
 
-Gang-request timing rows for `328a3f8` (evo2 jobs 1778–1780) are not included here: the recorded files were unavailable from the worker that updated this section.
+Gang-request timing was measured at `328a3f8` on evo2 (`EVO-X2`, `nproc=16`, maximum frequency 3000 MHz, SMT off, `performance` governor, `boost=0`). Each cell ran 100,000 requests with seed 42, one untimed warmup and five timed repeats. Observer CPUs were 8–15.
+
+| Cell | Slurm job | Measured CPUs | Gang width | Median start (ns/request) | Median round trip (ns/request) |
+|---|---:|---|---:|---:|---:|
+| gang-2t | 1778 | 0–1 | 1 | 578.094 | 3090.277 |
+| gang-4t | 1779 | 0–3 | 3 | 529.964 | 2868.322 |
+| gang-8t | 1780 | 0–7 | 7 | 487.858 | 2962.991 |
 
 ## 13. Open questions
 
