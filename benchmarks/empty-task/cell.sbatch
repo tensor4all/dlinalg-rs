@@ -59,7 +59,8 @@ def read_text(path: str) -> str:
     return p.read_text().strip() if p.is_file() else "missing"
 
 hostname = subprocess.check_output(["hostname", "-s"], text=True).strip()
-nproc = int(subprocess.check_output(["nproc"], text=True).strip())
+nproc = int(subprocess.check_output(["nproc", "--all"], text=True).strip())
+shell_affinity_cpus = len(os.sched_getaffinity(0))
 cpu_model = "unknown"
 for line in Path("/proc/cpuinfo").read_text().splitlines():
     if line.startswith("model name"):
@@ -125,6 +126,7 @@ record = {
     "kernel": platform.release(),
     "cpu_model": cpu_model,
     "nproc": nproc,
+    "shell_affinity_cpus": shell_affinity_cpus,
     "smt_active": smt_active,
     "l3_domains": l3_domains,
     "scaling_drivers_unique": sorted(set(drivers.values())),
