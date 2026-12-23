@@ -110,10 +110,10 @@ flow::run(&mut exec, options, |f| {
     let k = f.register(0usize);
     let row = f.chain(row_comm);            // the communicator stays on the coordinator
 
-    f.task(High).read(&a).write(&tile).run(|ctx| { .. });
+    f.task(Priority::High, &[a.read(), tile.write()], |ctx| { .. });
     f.comm(&row).write(&buf).start(|comm, buf| start_broadcast(comm, buf)); // -> impl Pending
     f.gang(|ctx| width).write_all(&panel).chain(&col).run(|member| { .. });
-    f.expand().input(&k).scope_read(&e1).scope_write(&e0).chain(&row).run(|f, k| { .. });
+    f.expand(&[k.read()], &[e1.read(), e0.write()], |children, ctx| { .. });
 })
 ```
 
@@ -190,7 +190,7 @@ The aim is `#![deny(unsafe_code)]` with one exception.
 
 - **Tiles** are `RwLock<MatMut>`-like cells over disjoint windows, obtained by safe splitting. The executor guarantees that a lock is free when a task starts, so tasks use `try_read` / `try_write`; a failure is a bug and panics. A scheduling bug thus cannot cause a data race.
 - **Gang members** claim the tiles they write in the same way, and release them before a barrier.
-- **Coordinator-only values.** threadteam runs one shared closure on all participants, so everything it captures must be `Sync`. Communicators are not under Open MPI, where they are pointers. A small cell checks at run time that only the creating thread touches its content. This is the one use of `unsafe` in the executor.
+- **Coordinator-only values (planned, not implemented).** threadteam runs one shared closure on all participants, so everything it captures must be `Sync`. Open MPI communicators are not `Sync`. The planned cell would check at run time that only the creating thread touches its content. This would be the one use of `unsafe` in the executor.
 - **Buffers in flight** are owned by the operation. Buffers of gang members move to the coordinator and back, without copying. For tiles, the first version copies into an owned contiguous buffer. Lending a tile directly to MPI is a later optimization, and its `unsafe` belongs to the MPI adapter of the solver.
 
 The adapter must not free a buffer before its request has completed, also when an error occurs.
@@ -227,7 +227,20 @@ First version: one lock protecting the two priority queues and the dependency st
 
 Each phase uses small fixed-seed cases and exact checks where section 5 allows it.
 
-Empty-task timing: **not yet measured**. The Linux evo slot reported the `performance` governor but boost was enabled, so no timing was taken.
+Empty-task timing was measured at `fc64705d` ([PR #18 timing comment](https://github.com/tensor4all/dlinalg-rs/pull/18#issuecomment-8001848403), jobs 1740–1747). Each cell ran 100,000 empty tasks with seed 42, one untimed warmup and five timed repeats. The host was EVO-X2 (Ryzen AI MAX+ 395, `nproc=16`, SMT off, `performance` governor, `boost=0`). The binary was built on `evo` and run on `evo2` with `sbatch -p perf --exclusive`, one cell per job.
+
+| Cell | Median (ns/task) |
+|---|---:|
+| serial-1t | 350.122 |
+| parallel-2t | 851.924 |
+| parallel-4t | 1161.410 |
+| parallel-8t | 2070.690 |
+| serial-1t-expand | 797.150 |
+| parallel-2t-expand | 1968.372 |
+| parallel-4t-expand | 3648.200 |
+| parallel-8t-expand | 5815.340 |
+
+The [second campaign](https://github.com/tensor4all/dlinalg-rs/pull/18#issuecomment-8002484254) (jobs 1749–1756) repeated the measurement at the same commit and agreed within 0.2–3.3% per cell. Empty-task cost rises with thread count due to coordinator hand-off, and expansions cost about 2.3–2.8× as much as normal tasks at the same thread count, except at four threads where they cost about 3.1× as much.
 
 ## 13. Open questions
 
