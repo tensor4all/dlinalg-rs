@@ -39,6 +39,9 @@ pub(crate) struct State<'env> {
     /// Bumped on every change the coordinator may be sleeping on.
     pub(crate) version: u64,
     pub(crate) gang: Option<Launched<'env>>,
+    /// Workers running a normal task, plus the reserved lanes of the gang
+    /// whose members have not returned.
+    busy: usize,
     pub(crate) requests: VecDeque<Request<'env>>,
 }
 
@@ -166,24 +169,13 @@ impl<'env> Scheduler<'env> {
             if state.panic.is_some() || state.closed {
                 return None;
             }
-            // Rule G4: a collected worker waits at the gang's entry barrier; the
-            // workers left over keep running normal tasks.
-            if let Some(gang) = &mut state.gang
-                && gang.joined < gang.width
-            {
-                let index = gang.joined;
-                gang.joined += 1;
-                return Some(Work::Gang {
-                    index,
-                    width: gang.width,
-                    body: gang.body.clone(),
-                    accesses: gang.accesses.clone(),
-                    barrier: gang.barrier.clone(),
-                });
+            if let Some(work) = Self::join_gang(&mut state) {
+                return Some(work);
             }
             if let Some((id, Job::Normal { accesses, task })) =
                 state.graph.claim(&[Kind::High, Kind::Normal])
             {
+                state.busy += 1;
                 return Some(Work::Task(id, accesses, task));
             }
             if spins > 0 {
@@ -197,7 +189,43 @@ impl<'env> Scheduler<'env> {
         }
     }
 
-    pub(crate) fn compute(&self, id: Id, owner: &Arc<()>, accesses: Accesses, task: Compute<'env>) {
+    /// Take a lane of the launched gang for a free worker.
+    ///
+    /// Rule G4: the first worker to take a lane reserves all of them at once,
+    /// and only when that many workers are free. Until then free workers keep
+    /// running normal tasks; afterwards each takes a lane before any task.
+    fn join_gang(state: &mut State<'env>) -> Option<Work<'env>> {
+        let workers = state.stats.participants.saturating_sub(1);
+        let gang = state.gang.as_mut()?;
+        if gang.joined == gang.width {
+            return None;
+        }
+        if gang.joined == 0 {
+            if state.busy + gang.width > workers {
+                return None;
+            }
+            state.busy += gang.width;
+        }
+        let index = gang.joined;
+        gang.joined += 1;
+        Some(Work::Gang {
+            index,
+            width: gang.width,
+            body: gang.body.clone(),
+            accesses: gang.accesses.clone(),
+            barrier: gang.barrier.clone(),
+        })
+    }
+
+    /// Run a normal task; `worker` is false on the coordinator.
+    pub(crate) fn compute(
+        &self,
+        id: Id,
+        owner: &Arc<()>,
+        accesses: Accesses,
+        task: Compute<'env>,
+        worker: bool,
+    ) {
         match catch_unwind(AssertUnwindSafe(|| {
             task(&Context {
                 owner,
@@ -208,6 +236,7 @@ impl<'env> Scheduler<'env> {
                 let mut state = self.lock();
                 state.graph.complete_job(id);
                 state.stats.tasks += 1;
+                state.busy -= usize::from(worker);
                 self.wake(&mut state);
             }
             Err(panic) => self.cancel(panic),
@@ -217,7 +246,9 @@ impl<'env> Scheduler<'env> {
     pub(crate) fn work(&self, owner: &Arc<()>) {
         while let Some(work) = self.next() {
             match work {
-                Work::Task(id, accesses, task) => self.compute(id, owner, accesses, task),
+                Work::Task(id, accesses, task) => {
+                    self.compute(id, owner, accesses, task, true);
+                }
                 Work::Gang {
                     index,
                     width,
@@ -251,8 +282,9 @@ impl<'env> Scheduler<'env> {
         let mut state = self.lock();
         let gang = state.gang.as_mut().expect("a member's gang is launched");
         gang.left += 1;
-        if gang.left == gang.width {
-            let id = gang.id;
+        let done = (gang.left == gang.width).then_some(gang.id);
+        state.busy -= 1;
+        if let Some(id) = done {
             state.gang = None;
             state.graph.complete_job(id);
             state.stats.gangs += 1;

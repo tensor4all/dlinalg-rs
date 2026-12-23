@@ -173,7 +173,7 @@ In each case X finishes, which contradicts a permanent stop.
 
 ### 6.4 Check by search
 
-A small model is searched exhaustively over all schedules of random programs: 2 or 3 ranks, 1 to 3 workers, 3 to 6 operations (collectives, messages in shared mode, computations, gangs, expansions with one or two children), two chains, and a limit of 1 to 3 live outer tasks or none. It is the test [`dlinalg-flow/tests/model.rs`](../../dlinalg-flow/tests/model.rs); `DLINALG_FLOW_MODEL_PROGRAMS=30000` gives this table (CI searches 1500 programs per row):
+A small model is searched exhaustively over all schedules of random programs: 2 or 3 ranks, 1 to 3 workers, 3 to 8 operations (at most 7 with 3 ranks), counting the children of expansions (collectives, messages in shared mode, computations, gangs, expansions with one or two children, each a computation, a collective or a message), two chains, and a limit of 1 to 3 live outer tasks or none. It is the test [`dlinalg-flow/tests/model.rs`](../../dlinalg-flow/tests/model.rs); `DLINALG_FLOW_MODEL_PROGRAMS=30000` gives this table (CI searches 1500 programs per row):
 
 | Rules | Programs | Programs that can deadlock |
 |---|---:|---:|

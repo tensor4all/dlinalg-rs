@@ -268,7 +268,7 @@ impl<'env> Flow<'_, 'env> {
             };
             match claimed {
                 Some((id, Job::Normal { accesses, task })) => {
-                    scheduler.compute(id, self.owner, accesses, task);
+                    scheduler.compute(id, self.owner, accesses, task, false);
                 }
                 Some((id, Job::Coordinator)) => self.run_expansion(id),
                 None => {

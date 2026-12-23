@@ -261,13 +261,7 @@ fn an_escaped_chain_can_be_dropped_on_another_thread() {
             let mut escaped = None;
             run(&mut exec, serial(is_serial), |f| {
                 let chain = f.chain(communicator.clone());
-                f.comm(
-                    &chain,
-                    Use::Exclusive,
-                    &[],
-                    |_, _| Ok(After(3)),
-                    |_, _| {},
-                );
+                f.comm(&chain, Use::Exclusive, &[], |_, _| Ok(After(3)), |_, _| {});
                 let member = chain.clone();
                 f.gang(
                     &[chain.exclusive()],

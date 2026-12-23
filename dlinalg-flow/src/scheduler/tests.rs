@@ -104,3 +104,59 @@ fn panic_closes_claims_and_wakes_waiters() {
         assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
     });
 }
+
+/// Rule G4: no lane of a gang is taken while fewer workers are free than it
+/// needs, and once one is taken the others are reserved for it.
+#[test]
+fn the_lanes_of_a_gang_are_reserved_together() {
+    check(loom::model::Builder::new(), || {
+        let scheduler = Scheduler::new(&Options::default());
+        let owner = Arc::new(());
+        // Three workers, all played by this thread.
+        scheduler.set_width(4);
+        let task = || {
+            scheduler.insert(
+                None,
+                Accesses::new(),
+                Vec::new(),
+                Kind::Normal,
+                Job::Normal {
+                    accesses: Accesses::new(),
+                    task: Box::new(|_| ()),
+                },
+            )
+        };
+        let claim = || match scheduler.next() {
+            Some(Work::Task(id, accesses, task)) => Ok((id, accesses, task)),
+            Some(Work::Gang { index, .. }) => Err(index),
+            None => panic!("there is work"),
+        };
+        let finish = |(id, accesses, job): (Id, Accesses, Compute<'static>)| {
+            scheduler.compute(id, &owner, accesses, job, true)
+        };
+        task();
+        task();
+        let (first, second) = (claim().unwrap(), claim().unwrap());
+        scheduler.lock().gang = Some(Launched {
+            id: 0,
+            body: Arc::new(|_: &Member<'_, 'static>| ()),
+            accesses: Arc::default(),
+            width: 2,
+            joined: 0,
+            left: 0,
+            barrier: Arc::new(Barrier::new(2)),
+        });
+        // One worker is free and the gang needs two: it takes a task instead.
+        task();
+        let third = claim().expect("no lane may be taken alone");
+        finish(first);
+        finish(second);
+        // Two are free: the first lane reserves the second, although a task is
+        // ready before the second worker arrives.
+        task();
+        assert_eq!(claim().err(), Some(0));
+        assert_eq!(claim().err(), Some(1));
+        finish(third);
+        finish(claim().expect("the third worker still computes"));
+    });
+}
