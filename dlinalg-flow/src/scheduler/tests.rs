@@ -78,7 +78,7 @@ fn panic_closes_claims_and_wakes_waiters() {
             Job::Expansion {
                 inputs: Accesses::new(),
                 scope: Accesses::new(),
-                expand: Box::new(|_, _| panic!("worker must not claim an expansion")),
+                expand: Box::new(|_, _| {}),
             },
         );
         let x_access = Accesses::from([(0, crate::Mode::Write)]);
@@ -107,6 +107,13 @@ fn panic_closes_claims_and_wakes_waiters() {
         let (worker, peer) = (spawn(), spawn());
         worker.join().unwrap();
         peer.join().unwrap();
+        assert!(
+            matches!(
+                scheduler.state.lock().unwrap().graph.claim(true),
+                Some((_, Job::Expansion { .. }))
+            ),
+            "workers must leave the coordinator-only expansion unclaimed"
+        );
         let scheduler = loom::sync::Arc::try_unwrap(scheduler).ok().unwrap();
         let panic = catch_unwind(AssertUnwindSafe(|| scheduler.finish(false))).unwrap_err();
         assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
