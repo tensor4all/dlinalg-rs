@@ -1,0 +1,21 @@
+[package]
+name = "dlinalg"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "BSD-3-Clause"
+
+[features]
+mpi = ["dep:rsmpi-rt"]
+
+[dependencies]
+rsmpi-rt = { version = "0.9", optional = true, default-features = false, features = ["mpi-sys-backend"] }
+
+[[test]]
+name = "mpi_smoke"
+harness = false
+required-features = ["mpi"]
+
+[lints]
+workspace = true
