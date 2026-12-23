@@ -5,16 +5,33 @@ use crate::{Options, Priority};
 use loom::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
+/// Stack of a model thread, in words. loom's default (32 KiB) is too small for
+/// the unwinding paths of an unoptimised build on macOS arm64.
+const STACK_WORDS: usize = 1 << 16;
+
+fn spawn(body: impl FnOnce() + Send + 'static) -> loom::thread::JoinHandle<()> {
+    loom::thread::Builder::new()
+        .stack_size(STACK_WORDS)
+        .spawn(body)
+        .unwrap()
+}
+
+/// `model.check`, with `body` on a thread of its own: loom has no setting for
+/// the stack of the model closure itself.
+fn check(model: loom::model::Builder, body: fn()) {
+    model.check(move || spawn(body).join().unwrap());
+}
+
 #[test]
 fn readers_and_writer_follow_program_order() {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = Some(2);
-    model.check(|| {
+    check(model, || {
         let scheduler = loom::sync::Arc::new(Scheduler::new(&Options::default()));
         let owner = Arc::new(());
         let worker = {
             let (scheduler, owner) = (scheduler.clone(), owner.clone());
-            loom::thread::spawn(move || scheduler.work(&owner))
+            spawn(move || scheduler.work(&owner))
         };
         let reads = loom::sync::Arc::new(AtomicUsize::new(0));
         coordinate(&scheduler, &owner, Options::default(), 2, |f| {
@@ -51,7 +68,7 @@ fn readers_and_writer_follow_program_order() {
 
 #[test]
 fn panic_closes_claims_and_wakes_waiters() {
-    loom::model(|| {
+    check(loom::model::Builder::new(), || {
         let scheduler = loom::sync::Arc::new(Scheduler::new(&Options::default()));
         let owner = Arc::new(());
         let x_access = Accesses::from([(0, Mode::Write)]);
@@ -75,11 +92,11 @@ fn panic_closes_claims_and_wakes_waiters() {
                 task: Box::new(|_| panic!("dependent task should not start")),
             },
         );
-        let spawn = || {
+        let start = || {
             let (scheduler, owner) = (scheduler.clone(), owner.clone());
-            loom::thread::spawn(move || scheduler.work(&owner))
+            spawn(move || scheduler.work(&owner))
         };
-        let (worker, peer) = (spawn(), spawn());
+        let (worker, peer) = (start(), start());
         worker.join().unwrap();
         peer.join().unwrap();
         let scheduler = loom::sync::Arc::try_unwrap(scheduler).ok().unwrap();
