@@ -19,3 +19,7 @@ workspace = true
 [[bench]]
 name = "empty_task"
 harness = false
+
+[[bench]]
+name = "gang_request"
+harness = false
