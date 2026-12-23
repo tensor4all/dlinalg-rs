@@ -214,7 +214,7 @@ A prototype confirmed that the following compile and run together on threadteam 
 
 ## 11. Queue
 
-First version: one lock protecting the two priority queues and the dependency state. With tiles of 256, a task takes roughly 0.5 to 1 ms (assuming 35 to 70 GFlop/s per core), so 64 cores would issue at most about 130,000 tasks per second. Bulge chasing has much shorter tasks and is the critical case. Per-worker queues are added only if measurements require them.
+First version: one lock protects the dependency state and three ready lanes: expansions, high-priority normal tasks, and normal-priority normal tasks, in that order. With tiles of 256, a task takes roughly 0.5 to 1 ms (assuming 35 to 70 GFlop/s per core), so 64 cores would issue at most about 130,000 tasks per second. Bulge chasing has much shorter tasks and is the critical case. Per-worker queues are added only if measurements require them.
 
 ## 12. Tests and phases
 

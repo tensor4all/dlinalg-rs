@@ -21,10 +21,9 @@ Measures wall-clock nanoseconds per empty `dlinalg-flow` task per mode on `evo2`
 ## Usage (from `evo`)
 
 ```bash
-cargo build --locked --release -p dlinalg-flow --bench empty_task
-
-# Find the compiled bench binary
-BIN=$(find target/release/deps -maxdepth 1 -type f -executable -name 'empty_task-*' | head -n 1)
+# Use Cargo's reported executable path (under target/release/build on Cargo 1.100).
+BIN=$(set -o pipefail; cargo build --locked --release -p dlinalg-flow --bench empty_task --message-format=json |
+  jq -er 'select(.reason == "compiler-artifact" and .target.name == "empty_task" and .executable != null) | .executable') || exit 1
 
 # Dry run (resolves paths, verifies SHA-256 and ldd on evo2, prints exact sbatch line)
 python3 benchmarks/empty-task/submit.py --cell serial-1t --prebuilt "$BIN" --dry-run
