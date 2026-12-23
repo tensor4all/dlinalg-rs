@@ -48,10 +48,39 @@ fn readers_and_writer_follow_program_order() {
 }
 
 #[test]
+fn cancel_then_close_preserves_payload_and_wakes_worker() {
+    loom::model(|| {
+        let scheduler = loom::sync::Arc::new(Scheduler::default());
+        let worker = {
+            let scheduler = scheduler.clone();
+            loom::thread::spawn(move || scheduler.work(&Arc::new(())))
+        };
+        scheduler.cancel(Box::new(23u32));
+        scheduler.close();
+        worker.join().unwrap();
+        let scheduler = loom::sync::Arc::try_unwrap(scheduler).ok().unwrap();
+        let panic = catch_unwind(AssertUnwindSafe(|| scheduler.finish(false))).unwrap_err();
+        assert_eq!(panic.downcast_ref::<u32>(), Some(&23));
+    });
+}
+
+#[test]
 fn panic_closes_claims_and_wakes_waiters() {
     loom::model(|| {
         let scheduler = loom::sync::Arc::new(Scheduler::default());
         let owner = Arc::new(());
+        // A ready coordinator-only reservation must not prevent workers from
+        // claiming the independent task behind it, even in the higher lane.
+        scheduler.insert(
+            None,
+            Accesses::new(),
+            0,
+            Job::Expansion {
+                inputs: Accesses::new(),
+                scope: Accesses::new(),
+                expand: Box::new(|_, _| panic!("worker must not claim an expansion")),
+            },
+        );
         let x_access = Accesses::from([(0, crate::Mode::Write)]);
         scheduler.insert(
             None,

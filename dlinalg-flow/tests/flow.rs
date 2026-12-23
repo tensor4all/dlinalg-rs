@@ -9,6 +9,23 @@ use std::thread;
 use std::time::Duration;
 use threadteam::{Exec, Pool};
 
+// Join only after the body reports completion, so a stuck executor cannot block libtest.
+fn with_timeout(test: fn()) {
+    let (finished, result) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _ = finished.send(catch_unwind(test));
+    });
+    let outcome = result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("integration test did not finish within 10 seconds");
+    handle.join().unwrap();
+    if let Err(payload) = outcome {
+        resume_unwind(payload);
+    }
+}
+
+const TILES: usize = 16;
+
 fn test_pool(width: usize) -> Pool {
     // The default 2 ms acquisition window can expire on oversubscribed CI runners.
     Pool::builder()
@@ -26,8 +43,8 @@ fn plus(f: &mut Flow<'_, '_>, data: &Data<u32>, amount: u32) {
     });
 }
 
-fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; 4], dlinalg_flow::Stats) {
-    let mut result = [0; 4];
+fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; TILES], dlinalg_flow::Stats) {
+    let mut result = [0; TILES];
     let stats = run(
         exec,
         Options {
@@ -35,12 +52,18 @@ fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; 4], dlinalg_f
             live_limit: NonZeroUsize::new(3),
         },
         |f| {
-            let data = [1, 2, 3, 4].map(|x| f.register(x));
+            // Put the live tiles above the first byte of the scheduler's datum IDs.
+            for _ in 0..256 {
+                f.register(());
+            }
+            let data: [_; TILES] = std::array::from_fn(|i| {
+                f.register(seed.rotate_left(i as u32) ^ (0x8000_0000 | i as u32))
+            });
             let mut random = seed;
             for _ in 0..16 {
                 random = random.wrapping_mul(1664525).wrapping_add(1013904223);
-                let x = &data[(random >> 16) as usize % 4];
-                let y = &data[(random >> 22) as usize % 4];
+                let x = &data[(random >> 16) as usize % TILES];
+                let y = &data[(random >> 28) as usize % TILES];
                 let (input, output) = (x.clone(), y.clone());
                 match random % 4 {
                     0 => plus(f, y, random),
@@ -65,12 +88,30 @@ fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; 4], dlinalg_f
     (result, stats)
 }
 
-#[test]
+macro_rules! timed_tests {
+    ($($test:ident),+ $(,)?) => {
+        mod timed {
+            $(#[test]
+            fn $test() {
+                super::with_timeout(super::$test);
+            })+
+        }
+    };
+}
+
+timed_tests!(
+    borrowed_seeded_programs_match_serial,
+    nested_scope_cannot_escalate,
+    task_panic_joins_and_preserves_the_payload,
+    expansion_panic_stops_later_worker_task_and_preserves_payload,
+    caught_expansion_unwind_still_cancels_run,
+);
+
 fn borrowed_seeded_programs_match_serial() {
     let pool = test_pool(5);
     for width in 2..=5 {
         let mut exec = Exec::new(&pool, width).unwrap();
-        for seed in [7, 24, 42] {
+        for seed in [7, 0x9876_5432, 0xffff_fffb] {
             let (serial, serial_stats) = program(&mut exec, seed, true);
             let (parallel, stats) = program(&mut exec, seed, false);
             assert_eq!(parallel, serial);
@@ -84,7 +125,6 @@ fn borrowed_seeded_programs_match_serial() {
     }
 }
 
-#[test]
 fn nested_scope_cannot_escalate() {
     let panic = catch_unwind(|| {
         run(&mut Exec::serial(), Options::default(), |f| {
@@ -102,20 +142,28 @@ fn nested_scope_cannot_escalate() {
     );
 }
 
-#[test]
 fn task_panic_joins_and_preserves_the_payload() {
     let pool = test_pool(2);
     let mut exec = Exec::new(&pool, 2).unwrap();
     let followed = AtomicBool::new(false);
+    let coordinator = thread::current().id();
+    let (release, released) = mpsc::channel();
+    let (started, start) = mpsc::channel();
     let panic = catch_unwind(AssertUnwindSafe(|| {
-        run(&mut exec, Options::default(), |f| {
+        let followed = &followed;
+        run(&mut exec, Options::default(), move |f| {
             let x = f.register(0);
-            f.task(Priority::Normal, &[x.write()], |_| {
+            f.task(Priority::Normal, &[x.write()], move |_| {
+                assert_ne!(thread::current().id(), coordinator);
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
                 resume_unwind(Box::new(17u32))
             });
-            f.task(Priority::High, &[x.read()], |_| {
+            f.task(Priority::High, &[x.read()], move |_| {
                 followed.store(true, Relaxed)
             });
+            start.recv_timeout(Duration::from_secs(5)).unwrap();
+            release.send(()).unwrap();
         });
     }))
     .unwrap_err();
@@ -124,7 +172,6 @@ fn task_panic_joins_and_preserves_the_payload() {
     assert_eq!(run(&mut exec, Options::default(), |_| {}).participants, 2);
 }
 
-#[test]
 fn expansion_panic_stops_later_worker_task_and_preserves_payload() {
     let pool = test_pool(2);
     let mut exec = Exec::new(&pool, 2).unwrap();
@@ -161,37 +208,29 @@ fn expansion_panic_stops_later_worker_task_and_preserves_payload() {
     );
 }
 
-#[test]
 fn caught_expansion_unwind_still_cancels_run() {
     for serial in [true, false] {
-        let (finished, result) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let pool = test_pool(2);
-            let mut exec = Exec::new(&pool, 2).unwrap();
-            let mut caught = false;
-            let panic = catch_unwind(AssertUnwindSafe(|| {
-                run(
-                    &mut exec,
-                    Options {
-                        serial,
-                        ..Options::default()
-                    },
-                    |f| {
-                        let x = f.register(0);
-                        caught = catch_unwind(AssertUnwindSafe(|| {
-                            f.expand(&[], &[x.write()], |_, _| resume_unwind(Box::new(29u32)));
-                            drop(f.wait(&x));
-                        }))
-                        .is_err();
-                    },
-                );
-            }));
-            finished.send((caught, panic)).unwrap();
-        });
-        let (caught, panic) = result
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|err| panic!("run did not report completion (serial={serial}): {err}"));
-        handle.join().unwrap();
+        let pool = test_pool(2);
+        let mut exec = Exec::new(&pool, 2).unwrap();
+        let mut caught = false;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            run(
+                &mut exec,
+                Options {
+                    serial,
+                    ..Options::default()
+                },
+                |f| {
+                    let x = f.register(0);
+                    caught = catch_unwind(AssertUnwindSafe(|| {
+                        f.expand(&[], &[x.write()], |_, _| resume_unwind(Box::new(29u32)));
+                        drop(f.wait(&x));
+                    }))
+                    .is_err();
+                },
+            );
+        }));
+
         assert!(caught);
         assert_eq!(panic.unwrap_err().downcast_ref::<u32>(), Some(&29));
     }
