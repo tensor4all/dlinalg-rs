@@ -1,5 +1,7 @@
 use super::*;
-use crate::{Options, Priority, coordinate};
+use crate::coordinator::coordinate;
+use crate::graph::Mode;
+use crate::{Options, Priority};
 use loom::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -8,7 +10,7 @@ fn readers_and_writer_follow_program_order() {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = Some(2);
     model.check(|| {
-        let scheduler = loom::sync::Arc::new(Scheduler::default());
+        let scheduler = loom::sync::Arc::new(Scheduler::new(&Options::default()));
         let owner = Arc::new(());
         let worker = {
             let (scheduler, owner) = (scheduler.clone(), owner.clone());
@@ -50,13 +52,14 @@ fn readers_and_writer_follow_program_order() {
 #[test]
 fn panic_closes_claims_and_wakes_waiters() {
     loom::model(|| {
-        let scheduler = loom::sync::Arc::new(Scheduler::default());
+        let scheduler = loom::sync::Arc::new(Scheduler::new(&Options::default()));
         let owner = Arc::new(());
-        let x_access = Accesses::from([(0, crate::Mode::Write)]);
+        let x_access = Accesses::from([(0, Mode::Write)]);
         scheduler.insert(
             None,
             x_access.clone(),
-            2,
+            Vec::new(),
+            Kind::Normal,
             Job::Normal {
                 accesses: x_access.clone(),
                 task: Box::new(|_| resume_unwind(Box::new(17u32))),
@@ -65,7 +68,8 @@ fn panic_closes_claims_and_wakes_waiters() {
         scheduler.insert(
             None,
             x_access.clone(),
-            1,
+            Vec::new(),
+            Kind::High,
             Job::Normal {
                 accesses: x_access,
                 task: Box::new(|_| panic!("dependent task should not start")),

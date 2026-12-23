@@ -33,6 +33,7 @@ fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; 4], dlinalg_f
         Options {
             serial,
             live_limit: NonZeroUsize::new(3),
+            ..Options::default()
         },
         |f| {
             let data = [1, 2, 3, 4].map(|x| f.register(x));
