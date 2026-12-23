@@ -10,6 +10,7 @@ license = "BSD-3-Clause"
 mpi = ["dep:rsmpi-rt"]
 
 [dependencies]
+colmat = { version = "0.37", default-features = false }
 rsmpi-rt = { version = "0.9", optional = true, default-features = false, features = ["mpi-sys-backend"] }
 
 [[test]]
