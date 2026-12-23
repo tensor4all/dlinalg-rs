@@ -67,10 +67,36 @@ fn readers_and_writer_follow_program_order() {
 }
 
 #[test]
+fn cancel_then_close_preserves_payload_and_wakes_worker() {
+    check(loom::model::Builder::new(), || {
+        let scheduler = loom::sync::Arc::new(Scheduler::new(&Options::default()));
+        let worker = {
+            let scheduler = scheduler.clone();
+            spawn(move || scheduler.work(&Arc::new(())))
+        };
+        scheduler.cancel(Box::new(23u32));
+        scheduler.close();
+        worker.join().unwrap();
+        let scheduler = loom::sync::Arc::try_unwrap(scheduler).ok().unwrap();
+        let panic = catch_unwind(AssertUnwindSafe(|| scheduler.finish(false))).unwrap_err();
+        assert_eq!(panic.downcast_ref::<u32>(), Some(&23));
+    });
+}
+
+#[test]
 fn panic_closes_claims_and_wakes_waiters() {
     check(loom::model::Builder::new(), || {
         let scheduler = loom::sync::Arc::new(Scheduler::new(&Options::default()));
         let owner = Arc::new(());
+        // A ready coordinator-only reservation must not prevent workers from
+        // claiming the independent task behind it, even in the higher lane.
+        scheduler.insert(
+            None,
+            Accesses::new(),
+            vec![],
+            Kind::Expansion,
+            Job::Coordinator,
+        );
         let x_access = Accesses::from([(0, Mode::Write)]);
         scheduler.insert(
             None,
@@ -99,6 +125,18 @@ fn panic_closes_claims_and_wakes_waiters() {
         let (worker, peer) = (start(), start());
         worker.join().unwrap();
         peer.join().unwrap();
+        assert!(
+            matches!(
+                scheduler
+                    .state
+                    .lock()
+                    .unwrap()
+                    .graph
+                    .claim(&[Kind::Expansion]),
+                Some((_, Job::Coordinator))
+            ),
+            "workers must leave the coordinator-only expansion unclaimed"
+        );
         let scheduler = loom::sync::Arc::try_unwrap(scheduler).ok().unwrap();
         let panic = catch_unwind(AssertUnwindSafe(|| scheduler.finish(false))).unwrap_err();
         assert_eq!(panic.downcast_ref::<u32>(), Some(&17));

@@ -321,7 +321,8 @@ impl Random {
     }
 }
 
-/// Largest number of operations in a program, children included.
+/// Maximum target size for two ranks (six operations); three ranks target at
+/// most five. A final expansion can add up to two children past the target.
 const SIZE: usize = 6;
 
 fn item(
