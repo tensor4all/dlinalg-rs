@@ -142,8 +142,13 @@ impl<'env> Scheduler<'env> {
                         expansion: Some((id, &scope)),
                         ..*flow
                     };
-                    expand(&mut children, &ctx);
-                    self.complete(id, true);
+                    match catch_unwind(AssertUnwindSafe(|| expand(&mut children, &ctx))) {
+                        Ok(()) => self.complete(id, true),
+                        Err(panic) => {
+                            self.cancel(panic);
+                            resume_unwind(Box::new(Cancelled));
+                        }
+                    }
                 }
             }
         }

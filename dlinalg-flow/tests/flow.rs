@@ -4,6 +4,8 @@ use dlinalg_flow::{Data, Flow, Options, Priority, run};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 use threadteam::{Exec, Pool};
 
@@ -120,4 +122,77 @@ fn task_panic_joins_and_preserves_the_payload() {
     assert_eq!(panic.downcast_ref::<u32>(), Some(&17));
     assert!(!followed.load(Relaxed));
     assert_eq!(run(&mut exec, Options::default(), |_| {}).participants, 2);
+}
+
+#[test]
+fn expansion_panic_stops_later_worker_task_and_preserves_payload() {
+    let pool = test_pool(2);
+    let mut exec = Exec::new(&pool, 2).unwrap();
+    let (started, busy) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (followed, mut later) = mpsc::channel();
+    let mut later_started = false;
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let later = &mut later;
+        let later_started = &mut later_started;
+        run(&mut exec, Options::default(), move |f| {
+            let x = f.register(0);
+            f.task(Priority::Normal, &[], move |_| {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            busy.recv_timeout(Duration::from_secs(5)).unwrap();
+            f.expand(&[], &[x.write()], |_, _| resume_unwind(Box::new(23u32)));
+            f.task(Priority::Normal, &[], move |_| followed.send(()).unwrap());
+
+            let unwind = catch_unwind(AssertUnwindSafe(|| drop(f.wait(&x)))).unwrap_err();
+            // Keep the coordinator inside submission while the worker tries to claim
+            // the queued task, independently of the incomplete expansion.
+            release.send(()).unwrap();
+            *later_started = later.recv_timeout(Duration::from_millis(200)).is_ok();
+            resume_unwind(unwind);
+        });
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<u32>(), Some(&23));
+    assert!(
+        !later_started && later.try_recv().is_err(),
+        "later task started"
+    );
+}
+
+#[test]
+fn caught_expansion_unwind_still_cancels_run() {
+    for serial in [true, false] {
+        let (finished, result) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let pool = test_pool(2);
+            let mut exec = Exec::new(&pool, 2).unwrap();
+            let mut caught = false;
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                run(
+                    &mut exec,
+                    Options {
+                        serial,
+                        ..Options::default()
+                    },
+                    |f| {
+                        let x = f.register(0);
+                        caught = catch_unwind(AssertUnwindSafe(|| {
+                            f.expand(&[], &[x.write()], |_, _| resume_unwind(Box::new(29u32)));
+                            drop(f.wait(&x));
+                        }))
+                        .is_err();
+                    },
+                );
+            }));
+            finished.send((caught, panic)).unwrap();
+        });
+        let (caught, panic) = result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|err| panic!("run did not report completion (serial={serial}): {err}"));
+        handle.join().unwrap();
+        assert!(caught);
+        assert_eq!(panic.unwrap_err().downcast_ref::<u32>(), Some(&29));
+    }
 }

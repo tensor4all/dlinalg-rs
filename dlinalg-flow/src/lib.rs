@@ -60,7 +60,9 @@ pub enum Priority {
 /// Closures may borrow caller data; the coordinator is the calling thread.
 ///
 /// # Panics
-/// Resumes the first uncaught panic after stopping new work and joining the team.
+/// Resumes the first recorded panic after stopping new work and joining the team.
+/// A panic escaping a task or expansion cancels the run even if the submission
+/// closure catches the resulting unwind.
 ///
 /// See the [crate example](crate).
 pub fn run<'env>(
