@@ -249,6 +249,7 @@ fn run_once(exec: &mut Exec<'_>, cfg: &Config) -> (Duration, Stats) {
     let options = Options {
         serial: cfg.mode == Mode::Serial,
         live_limit: cfg.live_limit,
+        ..Options::default()
     };
     let tasks = cfg.tasks;
     let kind = cfg.kind;

@@ -1,6 +1,6 @@
 ## Tile dataflow executor: design
 
-Status: normal tasks and scoped expansions are implemented in `dlinalg-flow`. Communication and gangs below remain design sketches.
+Status: normal tasks, scoped expansions, communication tasks, chains and gangs are implemented in `dlinalg-flow`. The MPI adapter is not (section 12).
 
 > **Provenance** — Written by AI (model: `claude-opus-5-6`, Claude Code) at the project owner's request. Not yet reviewed by a human.
 
@@ -49,7 +49,7 @@ participant C   task  task  task  task         at least one worker stays outside
 
 pika offers the same as an option (`PIKA_MPI_ENABLE_POOL`, off by default; not created on one rank or with fewer than two threads). Without it, pika's compute threads poll between tasks, and DLA-Future requires `MPI_THREAD_MULTIPLE`.
 
-With a single rank there is no communication, so the coordinator also computes once submission is finished.
+With a single rank (`Options::multi_rank` false) the coordinator also computes while it waits, unless an operation is in flight or a gang runs.
 
 ## 3. Task kinds
 
@@ -65,20 +65,27 @@ A **chain** is an ordered resource standing for one communicator. Collectives ta
 
 Point-to-point operations may take the chain in shared mode and then start in any order. In that case the algorithm must give concurrent messages between the same pair of ranks different tags.
 
+A communication task has two closures, both run on the coordinator. `start` begins the operation and returns a `Pending` that owns the buffers; `finish` receives the completed `Pending`, for example to copy a received buffer into a tile. The data the task declares stay reserved until `finish` returns; only the chain is released early.
+
+The coordinator also starts and tests operations inside every submission call, so communication progresses while the outer closure is still submitting. A closure that computes for a long time between submissions delays it.
+
 ### 3.3 Gang task
 
 Runs on `width` workers at once, which share a barrier. DLA-Future uses this for the panel factorization, the T factor and the rank-one problem of divide and conquer. `width` may depend on input values and is computed when the gang starts.
 
 Some gangs communicate between barriers; the panel factorization performs two all-reduces per matrix column. A member cannot call MPI, so it hands the operation and its buffer to the coordinator, waits, and gets the buffer back. While waiting for the result, the coordinator keeps progressing every other request.
 
-The barrier is our own, because threadteam's barrier spans the whole team. It spins, then sleeps, and is released on cancellation.
+The barrier is our own, because threadteam's barrier spans the whole team. It spins, then sleeps, and is released on cancellation. A collected worker waits at this barrier before the body starts.
+
+The width is clamped to the number of workers. A gang holds its chains exclusively until every member has returned. A member lends a buffer by moving it into its request and getting it back from the reply; nothing is copied.
 
 ### 3.4 Expansion
 
 In divide and conquer, the size of the matrix product is known only after deflation. An expansion reserves its position first and submits its contents later.
 
 - It declares **inputs**, whose values it waits for, and a **scope**: the data and chains its children may use.
-- The coordinator calls the closure once the inputs and preceding conflicting accesses to the scope have finished. Children take the reserved position in every access order. The executor releases children when the closure returns, so its input guards cannot conflict with child writes, and holds the enclosing reservation until every descendant finishes.
+- A chain in the scope is held until every descendant has finished.
+- The coordinator calls the closure once the inputs and preceding conflicting accesses to the scope have finished (for a chain: preceding communication tasks have started). Children take the reserved position in every access order. The executor releases children when the closure returns, so its input guards cannot conflict with child writes, and holds the enclosing reservation until every descendant finishes.
 - A child using anything outside the scope is a programming error and is rejected.
 - An expansion may contain expansions but no gangs (see rule G2).
 
@@ -97,7 +104,7 @@ The alternative, waiting on the coordinator for the value before submitting more
 | waiting for MPI inside a task (Givens rotations, permutations) | separate compute and communication tasks inside an expansion |
 | semaphores between bulge-chasing sweeps | access order on blocks of the band, section 7 |
 
-## 4. Interface sketch
+## 4. Interface
 
 ```rust
 pub trait Pending {
@@ -105,19 +112,22 @@ pub trait Pending {
     fn poll(&mut self) -> Result<bool, Fatal>;
 }
 
-flow::run(&mut exec, options, |f| {
+run(&mut exec, options, |f| {
     let tile = f.register(data);
     let k = f.register(0usize);
     let row = f.chain(row_comm);            // the communicator stays on the coordinator
 
     f.task(Priority::High, &[a.read(), tile.write()], |ctx| { .. });
-    f.comm(&row).write(&buf).start(|comm, buf| start_broadcast(comm, buf)); // -> impl Pending
-    f.gang(|ctx| width).write_all(&panel).chain(&col).run(|member| { .. });
-    f.expand(&[k.read()], &[e1.read(), e0.write()], |children, ctx| { .. });
-})
+    f.comm(&row, Use::Exclusive, &[buf.write()],
+           |comm, ctx| start_broadcast(comm, ctx),     // -> Result<impl Pending, Fatal>
+           |done, ctx| { .. });
+    f.gang(&[panel.write(), col.exclusive()], |ctx| width,
+           |member| { member.barrier()?; member.comm(&col, start, finish)?; });
+    f.expand(&[k.read()], &[e1.read(), e0.write(), row.shared()], |children, ctx| { .. });
+});
 ```
 
-Names are provisional. `run` returns when every task and request has finished. Closures may borrow data of the caller, as with `std::thread::scope`.
+`run` returns when every task and request has finished. Closures may borrow data of the caller, as with `std::thread::scope`. The outer closure, expansion closures, `start`, `finish` and the width closure run on the calling thread and need not be `Send`. Task and gang bodies run on workers.
 
 `f.wait(&x)` lets the outer closure wait for a value while the coordinator keeps working. It is meant for the end of an algorithm, since it holds back further submission.
 
@@ -139,7 +149,7 @@ So "bitwise equal in serial and parallel mode" is required of Cholesky, which ha
 - **G1. The coordinator never blocks in MPI.** It only starts and tests operations, also on behalf of a gang.
 - **G2. Gangs run one at a time and in program order.** A gang starts only when all earlier gangs on the rank have finished.
 - **G3. A gang leaves one worker free.** If it takes all workers, it starts only when all earlier tasks on the rank have finished. With one worker, this applies to every gang. An expansion counts as unfinished until all its children have finished.
-- **G4. All lanes of a gang are reserved together.** While a gang collects workers, the last free worker keeps running normal tasks.
+- **G4. All lanes of a gang are reserved together.** While a gang collects workers, the workers it does not need keep running normal tasks. No gang collects a worker before G2 and G3 let it start. Section 6.4 shows that deadlock freedom does not depend on reserving the lanes together while G2 and G3 hold; the executor does it anyway, so that it does not depend on G2 alone. A gang wider than the number of free workers waits until enough workers are free at once, so under a steady supply of tasks it can wait for the queue to drain; this is the accepted cost of the blocker-2 fix.
 - **G5. The limit on live tasks applies only to the outer submission,** never to children of an expansion.
 
 ### 6.2 Requirements on the algorithm
@@ -163,16 +173,19 @@ In each case X finishes, which contradicts a permanent stop.
 
 ### 6.4 Check by search
 
-A small model was searched exhaustively over all schedules of random programs (2 or 3 ranks, 1 to 3 workers, 3 to 7 operations, two chains; script [`dataflow-model.py`](dataflow-model.py), about 11 s per row, so the program counts vary between runs):
+A small model is searched exhaustively over all schedules of random programs: 2 or 3 ranks, 1 to 3 workers, 3 to 8 operations (at most 7 with 3 ranks), counting the children of expansions (collectives, messages in shared mode, computations, gangs, expansions with one or two children, each a computation, a collective or a message), two chains, and a limit of 1 to 3 live outer tasks or none. It is the test [`dlinalg-flow/tests/model.rs`](../../dlinalg-flow/tests/model.rs); `DLINALG_FLOW_MODEL_PROGRAMS=30000` gives this table (CI searches 1500 programs per row):
 
 | Rules | Programs | Programs that can deadlock |
 |---|---:|---:|
-| all | 4592 | 0 |
-| without G3 | 4694 | 34 |
-| without G2 | 7087 | 999 |
-| without G1 | 7194 | 855 |
+| all | 30000 | 0 |
+| without G1 | 30000 | 1325 |
+| without G2 | 30000 | 442 |
+| without G3 | 30000 | 22 |
+| G3 not counting the children of expansions | 30000 | 3 |
+| without G4 (lanes reserved one by one) | 30000 | 0 |
+| without G5 (limit applied to children) | 30000 | 7243 |
 
-Each of these rules is therefore necessary. The model does not cover expansions, the task limit or partial reservation (G4, G5); these rest on the argument above and must be added to the model tests of the crate.
+G1, G2, G3 and G5 are therefore necessary. **G4 is not needed** while G2 and G3 hold: only one gang at a time collects workers on a rank, and it starts collecting only when the workers it lacks are running tasks that end. It matters once G2 is dropped: two gangs can then each hold some lanes of one rank for ever, which the model tests show with a hand-made program. A gang wider than the number of free workers waits until enough workers are free at once, so under a steady supply of tasks it can wait for the queue to drain; this is the accepted cost of the blocker-2 fix.
 
 ## 7. Bulge chasing without suspended tasks
 
@@ -186,31 +199,29 @@ If this proves too slow, the fallback is a resumable task that returns to the qu
 
 ## 8. Memory safety
 
-The aim is `#![deny(unsafe_code)]` with one exception.
+`dlinalg-flow` has no `unsafe` code.
 
 - **Tiles** are `RwLock<MatMut>`-like cells over disjoint windows, obtained by safe splitting. The executor guarantees that a lock is free when a task starts, so tasks use `try_read` / `try_write`; a failure is a bug and panics. A scheduling bug thus cannot cause a data race.
 - **Gang members** claim the tiles they write in the same way, and release them before a barrier.
-- **Coordinator-only values (planned, not implemented).** threadteam runs one shared closure on all participants, so everything it captures must be `Sync`. Open MPI communicators are not `Sync`. The planned cell would check at run time that only the creating thread touches its content. This would be the one use of `unsafe` in the executor.
+- **Coordinator-only values.** threadteam runs one shared closure on all participants, so everything it captures must be `Sync`. Open MPI communicators are not `Sync`. A chain keeps its communicator in a `send_wrapper::SendWrapper`, which checks at run time that only the creating thread touches or drops its content. The run holds one reference until all other closures are dropped. The same wrapper carries the outer closure to the leader.
 - **Buffers in flight** are owned by the operation. Buffers of gang members move to the coordinator and back, without copying. For tiles, the first version copies into an owned contiguous buffer. Lending a tile directly to MPI is a later optimization, and its `unsafe` belongs to the MPI adapter of the solver.
 
 The adapter must not free a buffer before its request has completed, also when an error occurs.
-
-A prototype confirmed that the following compile and run together on threadteam 0.7.4: borrowed (non-`'static`) task closures, `RwLock` tiles over one split allocation, the coordinator-only cell holding a non-`Send` value, and a buffer moved from a worker to the coordinator and back.
 
 ## 9. Threads
 
 - `run` takes `&mut Exec` and opens one team scope, inside which threadteam guarantees that all participants run at the same time.
 - The caller must be on the thread that initialized MPI.
 - The pool is occupied while `run` is active. Other work on it waits or runs serially.
-- **Serial mode** is used on request, for a budget of one, and when threadteam refuses the team. Each task runs at submission, communications are started and tested, and only a task that needs a result waits for it, testing all requests meanwhile. Ranks in serial and parallel mode can work together, because the order per chain is the same. A refused team is reported in the statistics, since it is slow.
+- **Serial mode** is used on request, for a budget of one, and when threadteam refuses the team. Communications are started and tested without waiting. Computations (tasks, expansions and gangs, the latter with one member on the coordinator) finish before their submission returns, testing all requests meanwhile; this is safe by A1, because everything such a computation waits for was submitted earlier. Ranks in serial and parallel mode can work together, because the order per chain is the same. A refused team is reported in the statistics, since it is slow.
 - Placement follows threadteam. The coordinator is the leader and is pinned like it.
-- Idle workers spin briefly and then sleep. The coordinator spins while requests are active or a gang runs, and sleeps otherwise.
+- Idle workers spin briefly and then sleep. The coordinator polls, yielding in between, while requests are active or a gang runs, and sleeps otherwise.
 
 ## 10. Errors
 
 - **Numerical failures are values.** A matrix that is not positive definite sets an `info` datum; the kernel finishes, the remaining tasks run, and `info` is combined across ranks at the end. All ranks then return the same result.
-- **Everything else is fatal when several ranks take part.** After a panic or an MPI error the other ranks may wait forever in a collective, and a started collective cannot be cancelled. The executor calls a user-supplied `on_fatal`, by default an abort. It must not return, and with MPI it calls `MPI_Abort`.
-- **With one rank,** a panic cancels the remaining tasks, joins all workers, and is then resumed.
+- **Everything else is fatal when several ranks take part.** After a panic or an MPI error the other ranks may wait forever in a collective, and a started collective cannot be cancelled. With `Options::multi_rank` the executor calls a user-supplied `Options::on_fatal`, by default an abort. It runs on the coordinator, the only thread allowed to call MPI, before anything in flight is dropped. It must not return, and with MPI it calls `MPI_Abort`. A panic on a worker reaches it at the coordinator's next step.
+- **With one rank,** a panic or a `Fatal` error cancels the remaining tasks, releases gang barriers and waiting members, drops what is in flight, joins all workers, and is then resumed. A gang member that sees `Cancelled` returns.
 
 ## 11. Queue
 
@@ -241,6 +252,14 @@ Empty-task timing was measured at `fc64705d` ([PR #18 timing comment](https://gi
 | parallel-8t-expand | 5815.340 |
 
 The [second campaign](https://github.com/tensor4all/dlinalg-rs/pull/18#issuecomment-8002484254) (jobs 1749–1756) repeated the measurement at the same commit and agreed within 0.2–3.3% per cell. Empty-task cost rises with thread count due to coordinator hand-off, and expansions cost about 2.3–2.8× as much as normal tasks at the same thread count, except at four threads where they cost about 3.1× as much.
+
+Gang-request timing was measured at `328a3f8` on evo2 (`EVO-X2`, `nproc=16`, maximum frequency 3000 MHz, SMT off, `performance` governor, `boost=0`). Each cell ran 100,000 requests with seed 42, one untimed warmup and five timed repeats. Observer CPUs were 8–15.
+
+| Cell | Slurm job | Measured CPUs | Gang width | Median start (ns/request) | Median round trip (ns/request) |
+|---|---:|---|---:|---:|---:|
+| gang-2t | 1778 | 0–1 | 1 | 578.094 | 3090.277 |
+| gang-4t | 1779 | 0–3 | 3 | 529.964 | 2868.322 |
+| gang-8t | 1780 | 0–7 | 7 | 487.858 | 2962.991 |
 
 ## 13. Open questions
 

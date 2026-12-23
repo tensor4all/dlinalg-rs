@@ -50,6 +50,7 @@ fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; TILES], dlina
         Options {
             serial,
             live_limit: NonZeroUsize::new(3),
+            ..Options::default()
         },
         |f| {
             // Put the live tiles above the first byte of the scheduler's datum IDs.
