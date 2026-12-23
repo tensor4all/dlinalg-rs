@@ -149,7 +149,7 @@ So "bitwise equal in serial and parallel mode" is required of Cholesky, which ha
 - **G1. The coordinator never blocks in MPI.** It only starts and tests operations, also on behalf of a gang.
 - **G2. Gangs run one at a time and in program order.** A gang starts only when all earlier gangs on the rank have finished.
 - **G3. A gang leaves one worker free.** If it takes all workers, it starts only when all earlier tasks on the rank have finished. With one worker, this applies to every gang. An expansion counts as unfinished until all its children have finished.
-- **G4. All lanes of a gang are reserved together.** While a gang collects workers, the workers it does not need keep running normal tasks. No gang collects a worker before G2 and G3 let it start. Section 6.4 shows that deadlock freedom does not depend on reserving the lanes together while G2 and G3 hold; the executor does it anyway, so that it does not depend on G2 alone.
+- **G4. All lanes of a gang are reserved together.** While a gang collects workers, the workers it does not need keep running normal tasks. No gang collects a worker before G2 and G3 let it start. Section 6.4 shows that deadlock freedom does not depend on reserving the lanes together while G2 and G3 hold; the executor does it anyway, so that it does not depend on G2 alone. A gang wider than the number of free workers waits until enough workers are free at once, so under a steady supply of tasks it can wait for the queue to drain; this is the accepted cost of the blocker-2 fix.
 - **G5. The limit on live tasks applies only to the outer submission,** never to children of an expansion.
 
 ### 6.2 Requirements on the algorithm
@@ -185,7 +185,7 @@ A small model is searched exhaustively over all schedules of random programs: 2 
 | without G4 (lanes reserved one by one) | 30000 | 0 |
 | without G5 (limit applied to children) | 30000 | 7243 |
 
-G1, G2, G3 and G5 are therefore necessary. **G4 is not needed** while G2 and G3 hold: only one gang at a time collects workers on a rank, and it starts collecting only when the workers it lacks are running tasks that end. It matters once G2 is dropped: two gangs can then each hold some lanes of one rank for ever, which the model tests show with a hand-made program.
+G1, G2, G3 and G5 are therefore necessary. **G4 is not needed** while G2 and G3 hold: only one gang at a time collects workers on a rank, and it starts collecting only when the workers it lacks are running tasks that end. It matters once G2 is dropped: two gangs can then each hold some lanes of one rank for ever, which the model tests show with a hand-made program. A gang wider than the number of free workers waits until enough workers are free at once, so under a steady supply of tasks it can wait for the queue to drain; this is the accepted cost of the blocker-2 fix.
 
 ## 7. Bulge chasing without suspended tasks
 
