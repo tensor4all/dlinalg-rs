@@ -1,0 +1,64 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust: stable
+          - os: macos-latest
+            rust: stable
+          - os: ubuntu-latest
+            rust: '1.89.0'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+        if: matrix.rust == 'stable'
+      - run: cargo clippy --locked --workspace --all-targets --profile ci
+        if: matrix.rust == 'stable'
+      - run: cargo test --locked --workspace --profile ci
+      - name: Check executor dependency tree
+        run: |
+          tree=$(cargo tree --locked -p dlinalg-flow --all-features --prefix none)
+          printf '%s\n' "$tree"
+          if grep -qi mpi <<< "$tree"; then exit 1; fi
+        shell: bash
+
+  mpi:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - mpi: Open MPI
+            packages: openmpi-bin libopenmpi-dev
+            compiler: mpicc.openmpi
+            launcher: mpiexec.openmpi --oversubscribe
+          - mpi: MPICH
+            packages: mpich libmpich-dev
+            compiler: mpicc.mpich
+            launcher: mpiexec.mpich
+    name: MPI (${{ matrix.mpi }})
+    env:
+      MPICC: ${{ matrix.compiler }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y libclang-dev ${{ matrix.packages }}
+      - run: cargo clippy --locked -p dlinalg --features mpi --all-targets --profile ci
+      - name: Six-rank smoke test
+        run: cargo test --locked -p dlinalg --features mpi --test mpi_smoke --profile ci
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: timeout 60s ${{ matrix.launcher }} -n 6
