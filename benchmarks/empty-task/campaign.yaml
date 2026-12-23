@@ -1,0 +1,101 @@
+schema_version: 1
+campaign: dlinalg-empty-task
+description: >-
+  Empty-task scheduling overhead campaign for dlinalg-flow on evo2
+  (AMD Ryzen AI MAX+ 395, 16 physical cores, SMT off, boost off, performance governor).
+  Each cell is submitted as a separate --exclusive Slurm job in partition perf
+  using a binary prebuilt on evo (--prebuilt); nothing is built on evo2.
+
+bench:
+  package: dlinalg-flow
+  target: empty_task
+  profile: release
+
+measurement:
+  metric: ns_per_task
+  statistic: median
+  spread: min-max
+  tasks: 100000
+  warmup: 1
+  repeats: 5
+  seed: 42
+  live_limit: none
+
+host_profile:
+  name: evo2-zen5-16c-smt-off
+  ssh_host: evo2
+  hostname_short: EVO-X2
+  expected_cpu_regex: 'Ryzen AI MAX\+ 395'
+  expected_nproc: 16
+  expected_smt_active: "0"
+  expected_scaling_driver: amd-pstate-epp
+  expected_governor: performance
+  expected_boost: "0"
+  expected_max_freq_khz: 3000000
+  min_freq_khz: 2850000
+  l3_domains:
+    - "0-7"
+    - "8-15"
+  placement: allocated
+
+slurm:
+  partition: perf
+  nodes: 1
+  ntasks: 1
+  cpus_per_task: 16
+  exclusive: true
+  time_limit: "00:05:00"
+
+storage:
+  evo_raw_root: "$HOME/work/dlinalg-empty-task"
+  evo2_stage_root: "$HOME/work/dlinalg-empty-task"
+
+cells:
+  serial-1t:
+    mode: serial
+    kind: normal
+    threads: 1
+    measured_cpus: "0"
+    observer_cpus: "8-15"
+  parallel-2t:
+    mode: parallel
+    kind: normal
+    threads: 2
+    measured_cpus: "0-1"
+    observer_cpus: "8-15"
+  parallel-4t:
+    mode: parallel
+    kind: normal
+    threads: 4
+    measured_cpus: "0-3"
+    observer_cpus: "8-15"
+  parallel-8t:
+    mode: parallel
+    kind: normal
+    threads: 8
+    measured_cpus: "0-7"
+    observer_cpus: "8-15"
+  serial-1t-expand:
+    mode: serial
+    kind: expand
+    threads: 1
+    measured_cpus: "0"
+    observer_cpus: "8-15"
+  parallel-2t-expand:
+    mode: parallel
+    kind: expand
+    threads: 2
+    measured_cpus: "0-1"
+    observer_cpus: "8-15"
+  parallel-4t-expand:
+    mode: parallel
+    kind: expand
+    threads: 4
+    measured_cpus: "0-3"
+    observer_cpus: "8-15"
+  parallel-8t-expand:
+    mode: parallel
+    kind: expand
+    threads: 8
+    measured_cpus: "0-7"
+    observer_cpus: "8-15"
