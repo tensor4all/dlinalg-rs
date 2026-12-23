@@ -13,7 +13,10 @@
 //! ```
 
 mod graph;
+mod pending;
 mod scheduler;
+
+pub use pending::{Fatal, Pending};
 
 use graph::{Accesses, Id, Mode};
 use scheduler::{Job, Scheduler};
