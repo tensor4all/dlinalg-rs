@@ -4,7 +4,17 @@ use dlinalg_flow::{Data, Flow, Options, Priority, run};
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 use threadteam::{Exec, Pool};
+
+fn test_pool(width: usize) -> Pool {
+    // The default 2 ms acquisition window can expire on oversubscribed CI runners.
+    Pool::builder()
+        .threads(width)
+        .acquire_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+}
 
 fn plus(f: &mut Flow<'_, '_>, data: &Data<u32>, amount: u32) {
     let out = data.clone();
@@ -55,7 +65,7 @@ fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; 4], dlinalg_f
 
 #[test]
 fn borrowed_seeded_programs_match_serial() {
-    let pool = Pool::builder().threads(5).build().unwrap();
+    let pool = test_pool(5);
     for width in 2..=5 {
         let mut exec = Exec::new(&pool, width).unwrap();
         for seed in [7, 24, 42] {
@@ -92,7 +102,7 @@ fn nested_scope_cannot_escalate() {
 
 #[test]
 fn task_panic_joins_and_preserves_the_payload() {
-    let pool = Pool::builder().threads(2).build().unwrap();
+    let pool = test_pool(2);
     let mut exec = Exec::new(&pool, 2).unwrap();
     let followed = AtomicBool::new(false);
     let panic = catch_unwind(AssertUnwindSafe(|| {
