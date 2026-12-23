@@ -8,9 +8,6 @@ on:
     types: [submitted, dismissed]
   issue_comment:
     types: [created, edited]
-concurrency:
-  group: xreview-labels-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: true
 permissions:
   contents: read
   issues: write
