@@ -175,7 +175,10 @@ name = "dlinalg"
 version = "0.1.0"
 dependencies = [
  "colmat",
+ "dlinalg-flow",
+ "num-complex",
  "rsmpi-rt",
+ "threadteam",
 ]
 
 [[package]]
@@ -611,6 +614,7 @@ checksum = "0a0015e290e0fcfe6b7161ab0af8c05852a889b3935754c631662df205fe20e3"
 dependencies = [
  "build-probe-mpi",
  "conv",
+ "num-complex",
  "once_cell",
  "rsmpi-sys",
  "smallvec",
