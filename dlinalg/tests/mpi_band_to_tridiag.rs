@@ -501,10 +501,14 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
 /// Fixed near-`MAX` regression check for `TridiagScalar::larfg`, where
 /// `beta` is representable while unscaled `beta - re` and `re - beta` overflow.
 fn check_larfg_near_limit<T: Element>() {
-    let cases: [Vec<T>; 2] = [
+    let cases: [Vec<T>; 3] = [
         vec![
             T::new(0.75 * T::MAX, 0.125 * T::MAX),
             T::new(0.125 * T::MAX, -0.125 * T::MAX),
+        ],
+        vec![
+            T::new(0.55 * T::MAX, -0.55 * T::MAX),
+            T::new(0.25 * T::MAX, 0.25 * T::MAX),
         ],
         vec![
             T::new(-0.75 * T::MAX, 0.25 * T::MAX),
@@ -570,6 +574,6 @@ fn main() {
     check_larfg_near_limit::<Complex64>();
     check::<f32>(&world, &grid, &pool, true);
     check::<f64>(&world, &grid, &pool, true);
-    check::<Complex32>(&world, &grid, &pool, false);
+    check::<Complex32>(&world, &grid, &pool, true);
     check::<Complex64>(&world, &grid, &pool, true);
 }
