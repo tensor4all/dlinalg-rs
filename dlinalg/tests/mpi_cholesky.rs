@@ -10,41 +10,51 @@ use threadteam::{Exec, Pool};
 
 trait Element: CholeskyScalar + Default + std::fmt::Debug {
     const EPS: f64;
+    type Bits: Eq + std::fmt::Debug;
     /// The imaginary part is dropped by real types.
     fn new(re: f64, im: f64) -> Self;
     fn parts(self) -> (f64, f64);
+    fn to_bits(self) -> Self::Bits;
 }
 
 macro_rules! real {
-    ($t:ty) => {
+    ($t:ty, $bits:ty) => {
         impl Element for $t {
             const EPS: f64 = <$t>::EPSILON as f64;
+            type Bits = $bits;
             fn new(re: f64, _: f64) -> Self {
                 re as $t
             }
             fn parts(self) -> (f64, f64) {
                 (self as f64, 0.0)
             }
+            fn to_bits(self) -> Self::Bits {
+                self.to_bits()
+            }
         }
     };
 }
 macro_rules! complex {
-    ($t:ty, $r:ty) => {
+    ($t:ty, $r:ty, $bits:ty) => {
         impl Element for $t {
             const EPS: f64 = <$r>::EPSILON as f64;
+            type Bits = ($bits, $bits);
             fn new(re: f64, im: f64) -> Self {
                 <$t>::new(re as $r, im as $r)
             }
             fn parts(self) -> (f64, f64) {
                 (self.re as f64, self.im as f64)
             }
+            fn to_bits(self) -> Self::Bits {
+                (self.re.to_bits(), self.im.to_bits())
+            }
         }
     };
 }
-real!(f32);
-real!(f64);
-complex!(Complex32, f32);
-complex!(Complex64, f64);
+real!(f32, u32);
+real!(f64, u64);
+complex!(Complex32, f32, u32);
+complex!(Complex64, f64, u64);
 
 #[derive(Clone, Copy, Debug)]
 struct Case {
@@ -114,13 +124,8 @@ fn local<T: Element>(dist: Distribution, entry: impl Fn(usize, usize) -> (f64, f
     data
 }
 
-fn bits<T: Element>(data: &[T]) -> Vec<(u64, u64)> {
-    data.iter()
-        .map(|x| {
-            let (re, im) = x.parts();
-            (re.to_bits(), im.to_bits())
-        })
-        .collect()
+fn bits<T: Element>(data: &[T]) -> Vec<T::Bits> {
+    data.iter().map(|x| x.to_bits()).collect()
 }
 
 fn factor<T: Element>(
@@ -199,8 +204,14 @@ fn positive_definite<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, case: Cas
         let mut data = input.clone();
         let report = factor(grid, exec, options, dist, &mut data);
         assert_eq!(report.info, 0, "{case:?}");
+        assert!(report.concurrent_steps <= report.overlapped_steps);
         if options.serial {
             assert_eq!(report.overlapped_steps, 0);
+            assert_eq!(report.concurrent_steps, 0);
+        } else if grid.shape() != (1, 1) && report.stats.participants <= 2 {
+            // In multi-rank mode the coordinator does not run compute kernels,
+            // so a 2-participant team has only one compute worker.
+            assert_eq!(report.concurrent_steps, 0);
         }
         let (rows, cols) = dist.local_shape();
         for j in 0..cols {
@@ -221,24 +232,35 @@ fn positive_definite<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, case: Cas
     }
 }
 
-/// Consecutive steps overlap with workers, on at least one rank.
+/// Consecutive steps both look ahead and execute kernels concurrently with
+/// multiple compute workers, on at least one rank.
 fn lookahead<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, case: Case) {
     let world = SimpleCommunicator::world();
     let dist = distribution(grid, case);
     let mut data: Vec<T> = local(dist, |i, j| lower(case.n, i, j));
     let report = factor(grid, exec, Options::default(), dist, &mut data);
-    assert_eq!(report.stats.participants, 2);
-    let local = report.overlapped_steps as u64;
-    let mut total = 0_u64;
-    world.all_reduce_into(&local, &mut total, SystemOperation::sum());
-    assert!(total > 0, "no overlap of consecutive steps");
+    assert_eq!(report.info, 0, "{case:?}");
+    assert_eq!(report.stats.participants, 3);
+    assert!(report.concurrent_steps <= report.overlapped_steps);
+    let counts = [
+        report.overlapped_steps as u64,
+        report.concurrent_steps as u64,
+    ];
+    let mut totals = [0_u64; 2];
+    world.all_reduce_into(&counts[..], &mut totals[..], SystemOperation::sum());
+    let [overlapped, concurrent] = totals;
     if world.rank() == 0 {
         println!(
-            "lookahead: {total} overlapped steps over all ranks, {} steps, {} ranks",
+            "lookahead: {overlapped} overlapped, {concurrent} concurrent steps over all ranks, {} steps, {} ranks",
             dist.rows.tiles(),
             world.size()
         );
     }
+    assert!(overlapped > 0, "no lookahead overlap of consecutive steps");
+    assert!(
+        concurrent > 0,
+        "no concurrent kernel execution across consecutive steps"
+    );
 }
 
 /// Every rank reports the first failing minor, and nothing hangs.
@@ -272,7 +294,7 @@ fn indefinite<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, case: Case) {
     }
 }
 
-fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>) {
+fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, concurrent: &mut Exec<'_>) {
     let (nr, nc) = grid.shape();
     let last = (nr as usize - 1, nc as usize - 1);
     let case = |n, tile, block, offset, source| Case {
@@ -298,7 +320,7 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>) {
     }
     let large = case(48, 4, 4, 0, last);
     positive_definite::<T>(grid, exec, large);
-    lookahead::<T>(grid, exec, large);
+    lookahead::<T>(grid, concurrent, case(144, 12, 12, 0, last));
     indefinite::<T>(grid, exec, case(13, 3, 3, 0, last));
 }
 
@@ -312,14 +334,18 @@ fn main() {
         n => panic!("unsupported MPI size {n}"),
     };
     let grid = Grid::new(&universe, r, c).unwrap();
+    // Three participants give the coordinator two compute workers in multi-rank
+    // mode, so panel and trailing-update kernels of consecutive steps can run
+    // concurrently on the same rank during `lookahead`.
     let pool = Pool::builder()
-        .threads(2)
+        .threads(3)
         .acquire_timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap();
     let mut exec = Exec::new(&pool, 2).unwrap();
-    scalar::<f32>(&grid, &mut exec);
-    scalar::<f64>(&grid, &mut exec);
-    scalar::<Complex32>(&grid, &mut exec);
-    scalar::<Complex64>(&grid, &mut exec);
+    let mut concurrent = Exec::new(&pool, 3).unwrap();
+    scalar::<f32>(&grid, &mut exec, &mut concurrent);
+    scalar::<f64>(&grid, &mut exec, &mut concurrent);
+    scalar::<Complex32>(&grid, &mut exec, &mut concurrent);
+    scalar::<Complex64>(&grid, &mut exec, &mut concurrent);
 }

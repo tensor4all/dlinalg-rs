@@ -29,9 +29,17 @@ use mpi::collective::SystemOperation;
 use threadteam::Exec;
 
 use crate::{
-    MatrixMut, PanelAxis, Tile, broadcast_panel, broadcast_panel_transposed,
+    MatrixMut, PanelAxis, Tile, broadcast_panel_transposed,
     mpi::{Grid, Pipelines, Scalar},
 };
+
+/// Largest matrix order accepted by [`cholesky`]. Kept strictly below
+/// `i32::MAX` so every 1-based failure index fits in `i32` as well as `u64`.
+const MAX_ORDER: usize = (i32::MAX - 1) as usize;
+/// Reduction sentinel representing success (no non-positive pivot).
+const NO_FAILURE: u64 = u64::MAX;
+
+const _: () = assert!((MAX_ORDER as u64) < NO_FAILURE);
 
 /// Scalars supported by [`cholesky`]: `f32`, `f64`, `c32` and `c64`.
 pub trait CholeskyScalar: Scalar + ComplexField + Send + Sync {
@@ -59,26 +67,77 @@ pub struct CholeskyReport {
     /// not positive definite (as in LAPACK `potrf`), the same on all ranks.
     pub info: usize,
     /// Number of steps of which a diagonal or panel task on this rank started
-    /// while trailing updates of the previous step were still unfinished here.
-    /// Zero in serial mode.
+    /// while trailing updates of the previous step were still unfinished here
+    /// (lookahead). Zero in serial mode.
     pub overlapped_steps: usize,
+    /// Number of steps of which a diagonal or panel kernel on this rank ran
+    /// concurrently with an in-flight trailing update kernel of the previous
+    /// step. Zero in serial mode and with a single compute thread.
+    pub concurrent_steps: usize,
     /// Local execution counts.
     pub stats: Stats,
 }
 
 /// What the tasks record besides the matrix.
 struct Trace {
-    /// Unfinished trailing updates of each step on this rank.
+    /// Unfinished trailing updates of each step on this rank (incremented at
+    /// submission, decremented on completion).
     updates: Vec<AtomicUsize>,
-    /// Whether a panel task of the step overlapped the previous step.
+    /// Trailing update kernels of each step currently executing on this rank.
+    in_flight_updates: Vec<AtomicUsize>,
+    /// Diagonal or panel kernels of each step currently executing on this rank.
+    in_flight_panels: Vec<AtomicUsize>,
+    /// Whether a panel task of the step started while updates of the previous
+    /// step were still unfinished (lookahead).
     overlapped: Vec<AtomicBool>,
+    /// Whether a panel kernel of the step ran concurrently with an in-flight
+    /// update kernel of the previous step.
+    concurrent: Vec<AtomicBool>,
+}
+
+/// Decrements an in-flight kernel counter when the kernel returns or unwinds.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
 }
 
 impl Trace {
-    fn panel_started(&self, step: usize) {
+    fn new(steps: usize) -> Self {
+        let zeros = || (0..steps).map(|_| AtomicUsize::new(0)).collect();
+        let flags = || (0..steps).map(|_| AtomicBool::new(false)).collect();
+        Self {
+            updates: zeros(),
+            in_flight_updates: zeros(),
+            in_flight_panels: zeros(),
+            overlapped: flags(),
+            concurrent: flags(),
+        }
+    }
+
+    fn enter_panel(&self, step: usize) -> InFlight<'_> {
         if step > 0 && self.updates[step - 1].load(SeqCst) > 0 {
             self.overlapped[step].store(true, SeqCst);
         }
+        self.in_flight_panels[step].fetch_add(1, SeqCst);
+        let guard = InFlight(&self.in_flight_panels[step]);
+        if step > 0 && self.in_flight_updates[step - 1].load(SeqCst) > 0 {
+            self.concurrent[step].store(true, SeqCst);
+        }
+        guard
+    }
+
+    fn enter_update(&self, step: usize) -> InFlight<'_> {
+        self.in_flight_updates[step].fetch_add(1, SeqCst);
+        let guard = InFlight(&self.in_flight_updates[step]);
+        if step + 1 < self.in_flight_panels.len()
+            && self.in_flight_panels[step + 1].load(SeqCst) > 0
+        {
+            self.concurrent[step + 1].store(true, SeqCst);
+        }
+        guard
     }
 }
 
@@ -127,7 +186,7 @@ struct Workspace<T> {
 /// # Panics
 /// Panics if the matrix is not square, its row and column tiles differ in size
 /// or do not meet on the diagonal, it is not distributed over `grid`, or its
-/// order exceeds `i32::MAX`.
+/// order exceeds `i32::MAX - 1`.
 pub fn cholesky<T: CholeskyScalar>(
     exec: &mut Exec<'_>,
     options: Options,
@@ -140,7 +199,7 @@ pub fn cholesky<T: CholeskyScalar>(
     let (col_nb, col_ranks, c, col_offset) = cols.layout();
     let n = rows.len();
     assert_eq!(n, cols.len(), "Cholesky requires a square matrix");
-    assert!(i32::try_from(n).is_ok(), "matrix order exceeds i32::MAX");
+    assert!(n <= MAX_ORDER, "matrix order exceeds i32::MAX - 1");
     assert_eq!(nb, col_nb, "Cholesky requires square tiles");
     assert_eq!(row_offset, col_offset, "tiles must meet on the diagonal");
     let (nr, nc) = grid.shape();
@@ -187,10 +246,7 @@ pub fn cholesky<T: CholeskyScalar>(
         })
         .collect();
 
-    let trace = Trace {
-        updates: (0..nt).map(|_| AtomicUsize::new(0)).collect(),
-        overlapped: (0..nt).map(|_| AtomicBool::new(false)).collect(),
-    };
+    let trace = Trace::new(nt);
     let result = AtomicUsize::new(0);
     let options = grid.flow_options(options);
     let local_rows = rows.local_tiles();
@@ -216,7 +272,7 @@ pub fn cholesky<T: CholeskyScalar>(
                 .iter_mut()
                 .map(|b| b.as_mut().map(|b| b.register(f)))
                 .collect();
-            let info = f.register(i32::MAX);
+            let info = f.register(NO_FAILURE);
 
             for k in 0..nt {
                 let kr = rows.tile_owner(k).expect("tile owner");
@@ -234,7 +290,11 @@ pub fn cholesky<T: CholeskyScalar>(
                 let row_start = rows.local_tile_prefix(k + 1);
                 let col_start = cols.local_tile_prefix(k + 1);
 
-                // Panel: broadcast the diagonal tile down its column, then solve.
+                // Panel: broadcast only the lower triangle of the diagonal tile
+                // down its column, then solve. Unlike DLA-Future's `call_L`,
+                // which skips broadcasts on singleton communicator axes, this
+                // helper (and `broadcast_panel_transposed` in `update`) still
+                // issues broadcasts when a grid dimension is 1.
                 if kc == c {
                     let lk = cols.local_tile_prefix(k);
                     let diagonal = if kr == r {
@@ -242,14 +302,13 @@ pub fn cholesky<T: CholeskyScalar>(
                     } else {
                         diagonals[k].as_ref().expect("diagonal workspace")
                     };
-                    broadcast_panel(
+                    broadcast_lower_diagonal(
                         f,
                         &pipelines,
-                        0,
-                        PanelAxis::Row,
                         kr as i32,
                         r as i32,
-                        std::slice::from_ref(diagonal),
+                        width(k),
+                        diagonal,
                     );
                     for i in row_start..local_rows {
                         trsm(f, trace, k, diagonal, &a[i + lk * local_rows]);
@@ -291,16 +350,74 @@ pub fn cholesky<T: CholeskyScalar>(
                 },
             );
             let info = *f.wait(&info);
-            if info != i32::MAX {
-                result.store(info as usize, SeqCst);
+            if info != NO_FAILURE {
+                result.store(usize::try_from(info).expect("order fits in usize"), SeqCst);
             }
         })
     };
     CholeskyReport {
         info: result.load(SeqCst),
         overlapped_steps: trace.overlapped.iter().filter(|o| o.load(SeqCst)).count(),
+        concurrent_steps: trace.concurrent.iter().filter(|c| c.load(SeqCst)).count(),
         stats,
     }
+}
+
+/// Broadcast only the lower triangle of a square diagonal tile along the column
+/// communicator, so the owning rank never reads the strict upper triangle.
+fn broadcast_lower_diagonal<'env, T: CholeskyScalar>(
+    f: &mut Flow<'_, 'env>,
+    pipelines: &Pipelines<'env>,
+    root: i32,
+    rank: i32,
+    width: usize,
+    tile: &Data<Tile<'env, T>>,
+) {
+    let is_root = rank == root;
+    let access = if is_root { tile.read() } else { tile.write() };
+    let count = width * (width + 1) / 2;
+    let source = tile.clone();
+    let dest = tile.clone();
+    f.comm(
+        &pipelines.col[0],
+        Use::Exclusive,
+        &[access],
+        move |comm, ctx| {
+            let packed = if is_root {
+                let tile = ctx.read(&source);
+                let tile = tile.try_read().expect("unlocked diagonal tile");
+                debug_assert_eq!(tile.nrows(), width);
+                debug_assert_eq!(tile.ncols(), width);
+                let mut packed = Vec::with_capacity(count);
+                for j in 0..width {
+                    for i in j..width {
+                        packed.push(tile[(i, j)]);
+                    }
+                }
+                packed
+            } else {
+                vec![T::MINUS_ONE; count]
+            };
+            comm.broadcast(root, packed)
+        },
+        move |request, ctx| {
+            if !is_root {
+                let packed = request.into_buffer();
+                assert_eq!(packed.len(), count);
+                let tile = ctx.write(&dest);
+                let mut tile = tile.try_write().expect("unlocked diagonal tile");
+                debug_assert_eq!(tile.nrows(), width);
+                debug_assert_eq!(tile.ncols(), width);
+                let mut index = 0;
+                for j in 0..width {
+                    for i in j..width {
+                        tile[(i, j)] = packed[index];
+                        index += 1;
+                    }
+                }
+            }
+        },
+    );
 }
 
 /// Broadcast the column panel of step `k` and update the trailing matrix.
@@ -368,11 +485,10 @@ fn potrf<'env, T: CholeskyScalar>(
     k: usize,
     start: usize,
     tile: &Data<Tile<'env, T>>,
-    info: &Data<i32>,
+    info: &Data<u64>,
 ) {
     let (output, status) = (tile.clone(), info.clone());
     f.task(Priority::High, &[tile.write(), info.write()], move |ctx| {
-        trace.panel_started(k);
         let tile = ctx.write(&output);
         let mut tile = tile.try_write().expect("unlocked tile");
         let order = tile.nrows();
@@ -381,6 +497,7 @@ fn potrf<'env, T: CholeskyScalar>(
             Par::Seq.shape(),
             Default::default(),
         ));
+        let active = trace.enter_panel(k);
         let factored = cholesky_in_place(
             tile.as_mut(),
             LltRegularization::default(),
@@ -388,10 +505,11 @@ fn potrf<'env, T: CholeskyScalar>(
             MemStack::new(&mut memory),
             Default::default(),
         );
+        drop(active);
         if let Err(LltError::NonPositivePivot { index }) = factored {
-            // The order fits, as checked on entry.
+            // Every 1-based pivot index is in `1..=n <= MAX_ORDER < NO_FAILURE`.
             let mut status = ctx.write(&status);
-            *status = (*status).min((start + index + 1) as i32);
+            *status = (*status).min((start + index + 1) as u64);
         }
     });
 }
@@ -408,17 +526,18 @@ fn trsm<'env, T: CholeskyScalar>(
         Priority::High,
         &[diagonal.read(), tile.write()],
         move |ctx| {
-            trace.panel_started(k);
             let diagonal = ctx.read(&input);
             let diagonal = diagonal.try_read().expect("unlocked tile");
             let tile = ctx.write(&output);
             let mut tile = tile.try_write().expect("unlocked tile");
+            let active = trace.enter_panel(k);
             // X L^H = B, solved as conj(L) X^T = B^T.
             solve_lower_triangular_in_place(
                 diagonal.as_ref().conjugate(),
                 tile.as_mut().transpose_mut(),
                 Par::Seq,
             );
+            drop(active);
         },
     );
 }
@@ -438,6 +557,7 @@ fn herk<'env, T: CholeskyScalar>(
         let panel = panel.try_read().expect("unlocked tile");
         let tile = ctx.write(&output);
         let mut tile = tile.try_write().expect("unlocked tile");
+        let active = trace.enter_update(k);
         triangular::matmul(
             tile.as_mut(),
             BlockStructure::TriangularLower,
@@ -449,6 +569,7 @@ fn herk<'env, T: CholeskyScalar>(
             T::MINUS_ONE,
             Par::Seq,
         );
+        drop(active);
         trace.updates[k].fetch_sub(1, SeqCst);
     });
 }
@@ -474,6 +595,7 @@ fn gemm<'env, T: CholeskyScalar>(
             let right = right.try_read().expect("unlocked tile");
             let tile = ctx.write(&output);
             let mut tile = tile.try_write().expect("unlocked tile");
+            let active = trace.enter_update(k);
             matmul(
                 tile.as_mut(),
                 Accum::Add,
@@ -482,6 +604,7 @@ fn gemm<'env, T: CholeskyScalar>(
                 T::MINUS_ONE,
                 Par::Seq,
             );
+            drop(active);
             trace.updates[k].fetch_sub(1, SeqCst);
         },
     );
