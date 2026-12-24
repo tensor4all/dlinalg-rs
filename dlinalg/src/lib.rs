@@ -13,6 +13,19 @@ pub use panel::{Panel, PanelAxis};
 pub mod mpi;
 
 #[cfg(feature = "mpi")]
+mod gen_to_std;
+#[cfg(feature = "mpi")]
+pub use gen_to_std::gen_to_std;
+
+#[cfg(feature = "mpi")]
+mod triangular;
+#[cfg(feature = "mpi")]
+pub use triangular::solve_lower_adjoint;
+
+#[cfg(feature = "mpi")]
+mod tile_tasks;
+
+#[cfg(feature = "mpi")]
 mod panel_broadcast;
 #[cfg(feature = "mpi")]
 pub use panel_broadcast::{broadcast_panel, broadcast_panel_transposed};
