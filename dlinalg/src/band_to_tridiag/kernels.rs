@@ -73,76 +73,138 @@ fn vector_mut<T>(x: &mut [T]) -> MatMut<'_, T> {
     MatMut::from_column_major_slice_mut(x, len, 1)
 }
 
-/// One step. `window` holds the `n` compact columns from the first row of the
-/// reflector on, `n` being its size; `m` rows of the band follow the diagonal
-/// block. Applies the reflector from both sides, then, if `m > 1`, replaces it
-/// by the one that removes the bulge this creates.
+/// The `rows` by `cols` block of compact columns which starts at `data[0]`.
+fn block<T>(data: &mut [T], rows: usize, cols: usize, band: usize) -> MatMut<'_, T> {
+    MatMut::from_column_major_slice_with_stride_mut(data, rows, cols, 2 * band - 1)
+}
+
+/// `w += tau A v` for the Hermitian `A`, of which the lower triangle is stored.
+fn hemv<T: TridiagScalar>(w: &mut [T], a: MatRef<'_, T>, v: &[T], tau: T) {
+    triangular::matmul(
+        vector_mut(w),
+        BlockStructure::Rectangular,
+        Accum::Add,
+        a,
+        BlockStructure::TriangularLower,
+        vector(v),
+        BlockStructure::Rectangular,
+        tau,
+        Par::Seq,
+    );
+    triangular::matmul(
+        vector_mut(w),
+        BlockStructure::Rectangular,
+        Accum::Add,
+        a.adjoint(),
+        BlockStructure::StrictTriangularUpper,
+        vector(v),
+        BlockStructure::Rectangular,
+        tau,
+        Par::Seq,
+    );
+}
+
+/// `A -= w v^H + v w^H` on the lower triangle.
+fn her2<T: TridiagScalar>(mut a: MatMut<'_, T>, w: &[T], v: &[T]) {
+    for (left, right) in [(w, v), (v, w)] {
+        triangular::matmul(
+            a.as_mut(),
+            BlockStructure::TriangularLower,
+            Accum::Add,
+            vector(left),
+            BlockStructure::Rectangular,
+            vector(right).adjoint(),
+            BlockStructure::Rectangular,
+            T::MINUS_ONE,
+            Par::Seq,
+        );
+    }
+    for j in 0..v.len() {
+        a[(j, j)] = a[(j, j)].real_only();
+    }
+}
+
+/// `dst += alpha x y^H`.
+fn ger<T: TridiagScalar>(dst: MatMut<'_, T>, x: &[T], y: &[T], alpha: T) {
+    matmul(
+        dst,
+        Accum::Add,
+        vector(x),
+        vector(y).adjoint(),
+        alpha,
+        Par::Seq,
+    );
+}
+
+/// One step on the `n` compact columns from the first row of the reflector on,
+/// `n` being its size; `m` rows of the band follow the diagonal block. The
+/// first `n1 >= 1` columns are in `head` and the others in `tail`, as when the
+/// step lies across two blocks. Applies the reflector from both sides, then, if
+/// `m > 1`, replaces it by the one that removes the bulge this creates.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step<T: TridiagScalar>(
-    window: &mut [T],
+    head: &mut [T],
+    tail: &mut [T],
+    n1: usize,
     band: usize,
     n: usize,
     m: usize,
     reflector: &mut Reflector<T>,
     work: &mut Work<T>,
 ) {
-    let stride = 2 * band - 1;
+    let n2 = n - n1;
     let tau = reflector.tau;
     let w = &mut work.w;
     {
-        let v = vector(&reflector.v[..n]);
-        let mut a = MatMut::from_column_major_slice_with_stride_mut(&mut *window, n, n, stride);
-        // w = tau A v, from the lower triangle.
-        triangular::matmul(
-            vector_mut(&mut w[..n]),
-            BlockStructure::Rectangular,
-            Accum::Replace,
-            a.as_ref(),
-            BlockStructure::TriangularLower,
-            v,
-            BlockStructure::Rectangular,
-            tau,
-            Par::Seq,
-        );
-        triangular::matmul(
-            vector_mut(&mut w[..n]),
-            BlockStructure::Rectangular,
-            Accum::Add,
-            a.as_ref().adjoint(),
-            BlockStructure::StrictTriangularUpper,
-            v,
-            BlockStructure::Rectangular,
-            tau,
-            Par::Seq,
-        );
+        let v = &reflector.v[..n];
+        let (v1, v2) = v.split_at(n1);
+        // w = tau A v - tau/2 (w^H v) v, from the lower triangle.
+        w[..n].fill(T::ZERO);
+        {
+            let (w1, w2) = w[..n].split_at_mut(n1);
+            hemv(w1, block(head, n1, n1, band).as_ref(), v1, tau);
+            if n2 > 0 {
+                let a21 = block(&mut head[n1..], n2, n1, band);
+                matmul(
+                    vector_mut(w1),
+                    Accum::Add,
+                    a21.as_ref().adjoint(),
+                    vector(v2),
+                    tau,
+                    Par::Seq,
+                );
+                matmul(
+                    vector_mut(w2),
+                    Accum::Add,
+                    a21.as_ref(),
+                    vector(v1),
+                    tau,
+                    Par::Seq,
+                );
+                hemv(w2, block(tail, n2, n2, band).as_ref(), v2, tau);
+            }
+        }
         let mut dot = [T::ZERO];
         matmul(
             vector_mut(&mut dot),
             Accum::Replace,
             vector(&w[..n]).adjoint(),
-            v,
+            vector(v),
             T::ONE,
             Par::Seq,
         );
         let factor = T::MINUS_HALF * dot[0] * tau;
-        for (w, &v) in w[..n].iter_mut().zip(&reflector.v[..n]) {
+        for (w, &v) in w[..n].iter_mut().zip(v) {
             *w += factor * v;
         }
         // A -= w v^H + v w^H.
-        for (left, right) in [(&w[..n], &reflector.v[..n]), (&reflector.v[..n], &w[..n])] {
-            triangular::matmul(
-                a.as_mut(),
-                BlockStructure::TriangularLower,
-                Accum::Add,
-                vector(left),
-                BlockStructure::Rectangular,
-                vector(right).adjoint(),
-                BlockStructure::Rectangular,
-                T::MINUS_ONE,
-                Par::Seq,
-            );
-        }
-        for j in 0..n {
-            a[(j, j)] = a[(j, j)].real_only();
+        let (w1, w2) = w[..n].split_at(n1);
+        her2(block(head, n1, n1, band), w1, v1);
+        if n2 > 0 {
+            let mut a21 = block(&mut head[n1..], n2, n1, band);
+            ger(a21.as_mut(), w2, v1, T::MINUS_ONE);
+            ger(a21, v2, w1, T::MINUS_ONE);
+            her2(block(tail, n2, n2, band), w2, v2);
         }
     }
     if m == 0 {
@@ -150,55 +212,55 @@ pub(crate) fn step<T: TridiagScalar>(
     }
     // Rows below the diagonal block, from the right.
     {
-        let v = vector(&reflector.v[..n]);
-        let mut a =
-            MatMut::from_column_major_slice_with_stride_mut(&mut window[n..], m, n, stride);
+        let (v1, v2) = reflector.v[..n].split_at(n1);
+        w[..m].fill(T::ZERO);
         matmul(
             vector_mut(&mut w[..m]),
-            Accum::Replace,
-            a.as_ref(),
-            v,
+            Accum::Add,
+            block(&mut head[n..], m, n1, band).as_ref(),
+            vector(v1),
             T::ONE,
             Par::Seq,
         );
-        matmul(
-            a.as_mut(),
-            Accum::Add,
-            vector(&w[..m]),
-            v.adjoint(),
-            -tau,
-            Par::Seq,
-        );
+        if n2 > 0 {
+            matmul(
+                vector_mut(&mut w[..m]),
+                Accum::Add,
+                block(&mut tail[n - n1..], m, n2, band).as_ref(),
+                vector(v2),
+                T::ONE,
+                Par::Seq,
+            );
+        }
+        ger(block(&mut head[n..], m, n1, band), &w[..m], v1, -tau);
+        if n2 > 0 {
+            ger(block(&mut tail[n - n1..], m, n2, band), &w[..m], v2, -tau);
+        }
     }
     if m == 1 {
         return;
     }
     // The first column of the bulge gives the next reflector.
-    reflector.generate(&mut window[n..n + m]);
-    if n == 1 {
-        return;
+    reflector.generate(&mut head[n..n + m]);
+    let v = &reflector.v[..m];
+    let factor = -reflector.tau.conjugated();
+    // H^H on the other columns, part by part.
+    let left = |mut a: MatMut<'_, T>, w: &mut [T]| {
+        matmul(
+            vector_mut(w),
+            Accum::Replace,
+            a.as_ref().adjoint(),
+            vector(v),
+            T::ONE,
+            Par::Seq,
+        );
+        ger(a.as_mut(), v, w, factor);
+    };
+    if n1 > 1 {
+        let rest = &mut head[n + 2 * band - 1..];
+        left(block(rest, m, n1 - 1, band), &mut w[..n1 - 1]);
     }
-    let v = vector(&reflector.v[..m]);
-    let mut a = MatMut::from_column_major_slice_with_stride_mut(
-        &mut window[n + stride..],
-        m,
-        n - 1,
-        stride,
-    );
-    matmul(
-        vector_mut(&mut w[..n - 1]),
-        Accum::Replace,
-        a.as_ref().adjoint(),
-        v,
-        T::ONE,
-        Par::Seq,
-    );
-    matmul(
-        a.as_mut(),
-        Accum::Add,
-        v,
-        vector(&w[..n - 1]).adjoint(),
-        -reflector.tau.conjugated(),
-        Par::Seq,
-    );
+    if n2 > 0 {
+        left(block(&mut tail[n - n1..], m, n2, band), &mut w[..n2]);
+    }
 }

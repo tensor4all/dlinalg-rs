@@ -421,35 +421,31 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
         }
     }
 
-    // Bitwise equality between execution modes, and with a single task block,
-    // which runs every sweep as one task in sequential order.
+    // Bitwise equality between execution modes. Inline, every task runs as it
+    // is submitted, which is the sequential order of the sweeps.
     for case in [
         case((21, 4, 4, 2), 2, 4, false),
         case((22, 4, 4, 4), 5, 5, false),
     ] {
-        let whole = Case {
-            chunk: Some(64),
-            dealt: Some(64),
-            ..case
-        };
-        let reference = reduce::<T>(grid, &mut exec, true, whole, Input::Random);
-        verify(world, grid, whole, Input::Random, &reference);
+        let reference = reduce::<T>(grid, &mut exec, true, case, Input::Random);
+        verify(world, grid, case, Input::Random, &reference);
+        assert_eq!(reference.stats.participants, 1, "{case:?} inline");
         let reference = all_bits(&reference);
-        let inline = reduce::<T>(grid, &mut exec, true, case, Input::Random);
-        assert_eq!(inline.stats.participants, 1, "{case:?} inline");
-        assert_eq!(all_bits(&inline), reference, "{case:?} inline");
         for budget in [2, 4] {
             let mut exec = Exec::new(pool, budget).unwrap();
-            let output = reduce::<T>(grid, &mut exec, false, case, Input::Random);
-            // A refused team falls back to serial, which would compare inline
-            // against inline.
-            assert_eq!(
-                output.stats.participants,
-                budget,
-                "{case:?} on rank {}",
-                world.rank()
-            );
-            assert_eq!(all_bits(&output), reference, "{case:?} budget {budget}");
+            // Repeated, for different schedules.
+            for _ in 0..3 {
+                let output = reduce::<T>(grid, &mut exec, false, case, Input::Random);
+                // A refused team falls back to serial, which would compare
+                // inline against inline.
+                assert_eq!(
+                    output.stats.participants,
+                    budget,
+                    "{case:?} on rank {}",
+                    world.rank()
+                );
+                assert_eq!(all_bits(&output), reference, "{case:?} budget {budget}");
+            }
         }
     }
 

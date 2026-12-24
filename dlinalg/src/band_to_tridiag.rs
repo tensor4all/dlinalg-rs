@@ -22,6 +22,8 @@
 //! the sweep moves on to the next rank.
 
 mod kernels;
+#[cfg(test)]
+mod timing;
 
 use std::collections::HashMap;
 
@@ -227,12 +229,17 @@ impl Layout {
         block / self.group % self.ranks
     }
 
-    /// Columns of a block which are kept apart, to visit the previous rank.
+    /// Columns of a block which are kept apart, to visit the previous rank:
+    /// `band` of them, or all of a block narrower than two bands, so that no
+    /// step crosses more than two pieces.
     fn head(self, block: usize) -> usize {
-        if block > 0 && self.owner(block - 1) != self.owner(block) {
-            self.band.min(self.len(block))
-        } else {
+        let len = self.len(block);
+        if block == 0 || self.owner(block - 1) == self.owner(block) {
             0
+        } else if len < 2 * self.band {
+            len
+        } else {
+            self.band
         }
     }
 
@@ -325,40 +332,33 @@ struct Block<T> {
 /// Pieces of adjacent columns, each with its first column.
 type Pieces<T> = Vec<(usize, Piece<T>)>;
 
-/// Run `f` on the `n` compact columns starting at `col`, in place if one piece
-/// holds them and otherwise in a gathered copy.
-fn with_window<T: TridiagScalar>(
-    pieces: &mut [(usize, &mut Vec<T>)],
+/// The `n` compact columns starting at `col`, as the part in the piece holding
+/// column `col`, its number of columns, and the part in the next piece.
+fn window<'a, T>(
+    pieces: &'a mut [(usize, &mut Vec<T>)],
     col: usize,
     n: usize,
     width: usize,
-    scratch: &mut Vec<T>,
-    f: impl FnOnce(&mut [T]),
-) {
-    let end = |first: usize, data: &Vec<T>| first + data.len() / width;
-    if let Some((first, data)) = pieces
-        .iter_mut()
-        .find(|(first, data)| *first <= col && col + n <= end(*first, data))
-    {
-        f(&mut data[(col - *first) * width..(col - *first + n) * width]);
-        return;
-    }
-    scratch.clear();
-    for (first, data) in pieces.iter() {
-        let (from, to) = (col.max(*first), (col + n).min(end(*first, data)));
-        if from < to {
-            scratch.extend_from_slice(&data[(from - first) * width..(to - first) * width]);
-        }
-    }
-    assert_eq!(scratch.len(), n * width, "window columns are held");
-    f(scratch);
-    for (first, data) in pieces.iter_mut() {
-        let (from, to) = (col.max(*first), (col + n).min(end(*first, data)));
-        if from < to {
-            data[(from - *first) * width..(to - *first) * width]
-                .copy_from_slice(&scratch[(from - col) * width..(to - col) * width]);
-        }
-    }
+) -> (&'a mut [T], usize, &'a mut [T]) {
+    let at = pieces
+        .iter()
+        .position(|(first, data)| *first <= col && col < first + data.len() / width)
+        .expect("window columns are held");
+    let (before, after) = pieces.split_at_mut(at + 1);
+    let (first, data) = &mut before[at];
+    let head = &mut data[(col - *first) * width..];
+    let n1 = n.min(head.len() / width);
+    let tail: &mut [T] = if n1 < n {
+        // The body of a block which is all head is empty.
+        let (_, next) = after
+            .iter_mut()
+            .find(|(_, data)| !data.is_empty())
+            .expect("next columns are held");
+        &mut next[..(n - n1) * width]
+    } else {
+        &mut []
+    };
+    (&mut head[..n1 * width], n1, tail)
 }
 
 /// The steps of `sweep` which start in `block`, after its first reflector if
@@ -374,12 +374,10 @@ fn chase<T: TridiagScalar>(
     let Layout { n, band, .. } = layout;
     let width = 2 * band;
     let mut work = Work::new(band);
-    let mut scratch = Vec::new();
     if block == layout.first_block(sweep) {
         let len = band.min(n - sweep - 1);
-        with_window(pieces, sweep, 1, width, &mut scratch, |column| {
-            reflector.start(column, len);
-        });
+        let (column, ..) = window(pieces, sweep, 1, width);
+        reflector.start(column, len);
     }
     let steps = layout.chunk_steps(sweep, block);
     stored.reserve(steps.len() * band);
@@ -391,9 +389,8 @@ fn chase<T: TridiagScalar>(
         stored.push(reflector.tau);
         stored.extend_from_slice(&reflector.v[1..len]);
         stored.resize(stored.len() + band - len, T::ZERO);
-        with_window(pieces, j, len, width, &mut scratch, |window| {
-            step(window, band, len, below, reflector, &mut work);
-        });
+        let (head, n1, tail) = window(pieces, j, len, width);
+        step(head, tail, n1, band, len, below, reflector, &mut work);
     }
 }
 
