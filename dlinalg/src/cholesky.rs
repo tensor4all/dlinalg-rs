@@ -94,6 +94,7 @@ impl<T: CholeskyScalar> Buffer<T> {
         Self {
             rows,
             cols,
+            // Any value: a tile is received before it is read.
             data: vec![T::MINUS_ONE; rows * cols],
         }
     }
