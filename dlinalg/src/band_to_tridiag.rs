@@ -24,37 +24,159 @@
 mod kernels;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod timing;
 
 use std::collections::HashMap;
 
 use colmat::MatRef;
-use dlinalg_flow::{Chain, Data, Flow, Options, Priority, Stats, Use, run};
+use dlinalg_flow::{Chain, Data, Fatal, Flow, Options, Priority, Stats, Use, run};
 use mpi::collective::SystemOperation;
 use threadteam::Exec;
 
 use crate::{
     BandScalar, Distribution, Matrix, MatrixMut,
-    mpi::{Communicator, Grid, Scalar},
+    mpi::{Communicator, Grid, Pipelines, Scalar},
 };
 
 use kernels::{Reflector, Work, step};
+
+/// Safety margin kept below `MPI_TAG_UB` when generating point-to-point tags.
+const TAG_MARGIN: i32 = 64;
+/// Maximum number of distinct tags cycled per directed rank pair.
+const MAX_TAG_WINDOW: i32 = 4096;
+
+/// Bounded point-to-point MPI tag counter keeping a margin below `MPI_TAG_UB`.
+#[derive(Clone, Debug)]
+struct TagCounter {
+    next: i32,
+    modulus: i32,
+    upper_bound: i32,
+}
+
+impl TagCounter {
+    fn new(tag_ub: i32) -> Result<Self, Fatal> {
+        let upper_bound = tag_ub
+            .checked_sub(TAG_MARGIN)
+            .filter(|&bound| bound >= 0)
+            .ok_or_else(|| {
+                Fatal::new(format!(
+                    "MPI_TAG_UB ({tag_ub}) is too small to keep a {TAG_MARGIN}-tag margin"
+                ))
+            })?;
+        let modulus = upper_bound.saturating_add(1).min(MAX_TAG_WINDOW);
+        Ok(Self {
+            next: 0,
+            modulus,
+            upper_bound,
+        })
+    }
+
+    fn next(&mut self) -> i32 {
+        let tag = self.next;
+        assert!(
+            (0..=self.upper_bound).contains(&tag),
+            "MPI tag {tag} exceeds safe bound {}",
+            self.upper_bound
+        );
+        self.next += 1;
+        if self.next == self.modulus {
+            self.next = 0;
+        }
+        tag
+    }
+}
+
+/// Per-pair bounded tags and reuse-serialization tokens for point-to-point
+/// communication on a shared chain.
+struct TagBook {
+    template: TagCounter,
+    counters: HashMap<(usize, usize), TagCounter>,
+    tokens: HashMap<(usize, bool, i32), Data<()>>,
+}
+
+impl TagBook {
+    fn new(template: TagCounter) -> Self {
+        Self {
+            template,
+            counters: HashMap::new(),
+            tokens: HashMap::new(),
+        }
+    }
+
+    fn next_tag(&mut self, from: usize, to: usize) -> i32 {
+        self.counters
+            .entry((from, to))
+            .or_insert_with(|| self.template.clone())
+            .next()
+    }
+
+    fn next_send<'env>(&mut self, f: &mut Flow<'_, 'env>, me: usize, to: usize) -> (i32, Data<()>) {
+        let tag = self.next_tag(me, to);
+        let token = self
+            .tokens
+            .entry((to, true, tag))
+            .or_insert_with(|| f.register(()))
+            .clone();
+        (tag, token)
+    }
+
+    fn next_recv<'env>(
+        &mut self,
+        f: &mut Flow<'_, 'env>,
+        from: usize,
+        me: usize,
+    ) -> (i32, Data<()>) {
+        let tag = self.next_tag(from, me);
+        let token = self
+            .tokens
+            .entry((from, false, tag))
+            .or_insert_with(|| f.register(()))
+            .clone();
+        (tag, token)
+    }
+}
 
 /// The real type of a [`TridiagScalar`].
 pub trait Real:
     Scalar + Default + Send + Sync + std::fmt::Debug + PartialEq + PartialOrd + 'static
 {
+    /// `0.0`.
+    const ZERO: Self;
     /// `-0.0`, which unlike `0.0` leaves every value unchanged when added.
     const NEG_ZERO: Self;
+    /// Magnitude above which kernel updates scale down before multiplying.
+    const OVERFLOW_THRESHOLD: Self;
+    /// Positive magnitude below which kernel updates scale up before multiplying.
+    const UNDERFLOW_THRESHOLD: Self;
+    /// Exact power-of-two factor (> 1) used to rescale away from underflow/overflow.
+    const SCALE_UP: Self;
+    /// Exact reciprocal of [`SCALE_UP`](Self::SCALE_UP).
+    const SCALE_DOWN: Self;
+    /// Maximum of two real values.
+    fn max_value(self, other: Self) -> Self;
 }
 
 impl Real for f32 {
+    const ZERO: Self = 0.0;
     const NEG_ZERO: Self = -0.0;
+    const OVERFLOW_THRESHOLD: Self = f32::from_bits((127 + 60) << 23);
+    const UNDERFLOW_THRESHOLD: Self = f32::from_bits((127 - 60) << 23);
+    const SCALE_UP: Self = f32::from_bits((127 + 64) << 23);
+    const SCALE_DOWN: Self = f32::from_bits((127 - 64) << 23);
+    fn max_value(self, other: Self) -> Self {
+        self.max(other)
+    }
 }
 
 impl Real for f64 {
+    const ZERO: Self = 0.0;
     const NEG_ZERO: Self = -0.0;
+    const OVERFLOW_THRESHOLD: Self = f64::from_bits((1023 + 500) << 52);
+    const UNDERFLOW_THRESHOLD: Self = f64::from_bits((1023 - 500) << 52);
+    const SCALE_UP: Self = f64::from_bits((1023 + 512) << 52);
+    const SCALE_DOWN: Self = f64::from_bits((1023 - 512) << 52);
+    fn max_value(self, other: Self) -> Self {
+        self.max(other)
+    }
 }
 
 /// Scalars supported by [`band_to_tridiagonal`]: `f32`, `f64`, `c32` and `c64`.
@@ -65,6 +187,12 @@ pub trait TridiagScalar: BandScalar {
     const COMPLEX: bool;
     /// The real part.
     fn real_part(self) -> Self::Float;
+    /// Maximum of `|re|` and `|im|`.
+    fn max_component(self) -> Self::Float;
+    /// Multiply by a real factor.
+    fn scale_real(self, factor: Self::Float) -> Self;
+    /// Whether this scalar is zero.
+    fn is_zero(self) -> bool;
     /// The reflector `H = I - tau v v^H` with `H^H x = (beta, 0, ..)` and real
     /// `beta`, as LAPACK `larfg`: `x[0]` becomes `beta`, `x[1..]` the reflector
     /// without its leading one; returns `tau`.
@@ -79,6 +207,22 @@ macro_rules! tridiag_scalar {
             fn real_part(self) -> $f {
                 let parts: fn($t) -> ($f, $f) = $parts;
                 parts(self).0
+            }
+            fn max_component(self) -> $f {
+                let parts: fn($t) -> ($f, $f) = $parts;
+                let (re, im) = parts(self);
+                re.abs().max(im.abs())
+            }
+            fn scale_real(self, factor: $f) -> Self {
+                let parts: fn($t) -> ($f, $f) = $parts;
+                let join: fn($f, $f) -> $t = $join;
+                let (re, im) = parts(self);
+                join(re * factor, im * factor)
+            }
+            fn is_zero(self) -> bool {
+                let parts: fn($t) -> ($f, $f) = $parts;
+                let (re, im) = parts(self);
+                re == 0.0 && im == 0.0
             }
             fn larfg(x: &mut [Self]) -> Self {
                 let parts: fn($t) -> ($f, $f) = $parts;
@@ -368,19 +512,19 @@ fn send<'env, T: TridiagScalar, D: Send + Sync + 'env>(
     f: &mut Flow<'_, 'env>,
     chain: &Chain<Communicator<'env>>,
     peer: usize,
-    tag: usize,
+    tag: i32,
     data: &Data<D>,
-    extra: Option<&Data<()>>,
+    extra: &[&Data<()>],
     pack: impl FnOnce(&D) -> Vec<T> + 'env,
 ) {
     let input = data.clone();
     let mut accesses = vec![data.read()];
-    accesses.extend(extra.map(Data::write));
+    accesses.extend(extra.iter().map(|token| token.write()));
     f.comm(
         chain,
         Use::Shared,
         &accesses,
-        move |comm, ctx| comm.send(peer as i32, tag_of(tag), pack(&ctx.read(&input))),
+        move |comm, ctx| comm.send(peer as i32, tag, pack(&ctx.read(&input))),
         |_, _| {},
     );
 }
@@ -391,27 +535,22 @@ fn receive<'env, T: TridiagScalar, D: Send + Sync + 'env>(
     f: &mut Flow<'_, 'env>,
     chain: &Chain<Communicator<'env>>,
     peer: usize,
-    tag: usize,
+    tag: i32,
     len: usize,
     data: &Data<D>,
-    extra: Option<&Data<()>>,
+    extra: &[&Data<()>],
     unpack: impl FnOnce(Vec<T>, &mut D) + 'env,
 ) {
     let output = data.clone();
     let mut accesses = vec![data.write()];
-    accesses.extend(extra.map(Data::write));
+    accesses.extend(extra.iter().map(|token| token.write()));
     f.comm(
         chain,
         Use::Shared,
         &accesses,
-        move |comm, _| comm.receive(peer as i32, tag_of(tag), vec![T::ZERO; len]),
+        move |comm, _| comm.receive(peer as i32, tag, vec![T::ZERO; len]),
         move |request, ctx| unpack(request.into_buffer(), &mut ctx.write(&output)),
     );
-}
-
-/// The communicator rejects a tag above its bound.
-fn tag_of(tag: usize) -> i32 {
-    i32::try_from(tag).unwrap_or(i32::MAX)
 }
 
 /// Reduce the Hermitian band matrix `A` of bandwidth `band`, stored in the
@@ -432,8 +571,14 @@ fn tag_of(tag: usize) -> i32 {
 ///
 /// Collective over the grid. Tasks run on `exec` through `dlinalg-flow`; the
 /// calling thread performs the MPI calls. The results are bitwise equal for any
-/// number of workers. MPI errors end the job, as configured by
-/// [`Grid::flow_options`], which is applied to `options`.
+/// number of workers. MPI pipeline setup errors are coordinated across `grid`
+/// and returned as `Err` before any work is submitted; runtime MPI errors
+/// during execution end the job, as configured by [`Grid::flow_options`], which
+/// is applied to `options`.
+///
+/// # Errors
+/// Returns an error if MPI pipeline setup or tag-bound validation fails on this
+/// rank or a peer rank.
 ///
 /// # Panics
 /// Panics if the matrix is not square, its row and column tiles differ in size
@@ -447,7 +592,40 @@ pub fn band_to_tridiagonal<T: TridiagScalar>(
     matrix: &MatrixMut<'_, T>,
     band: usize,
     blocks: BulgeBlocks,
-) -> Tridiagonal<T> {
+) -> Result<Tridiagonal<T>, Fatal> {
+    band_to_tridiagonal_with_pipelines(exec, options, grid, matrix, band, blocks, |grid, f| {
+        grid.pipelines(f, 2)
+    })
+}
+
+/// Like [`band_to_tridiagonal`], using `setup_pipelines` to construct the MPI
+/// pipelines.
+///
+/// Setup failures are coordinated across `grid` via [`Grid::coordinate_result`]
+/// before any communication or compute tasks are submitted, so if any rank
+/// fails setup, every rank returns `Err` without entering subsequent
+/// collectives alone.
+///
+/// # Errors
+/// Returns an error if `setup_pipelines` fails, returns fewer than two
+/// full-grid pipelines, `MPI_TAG_UB` is too small for the tag safety margin, or
+/// a peer rank fails setup.
+///
+/// # Panics
+/// Panics under the same matrix and block preconditions as
+/// [`band_to_tridiagonal`].
+pub fn band_to_tridiagonal_with_pipelines<'mpi, T: TridiagScalar>(
+    exec: &mut Exec<'_>,
+    options: Options,
+    grid: &Grid<'mpi>,
+    matrix: &MatrixMut<'_, T>,
+    band: usize,
+    blocks: BulgeBlocks,
+    setup_pipelines: impl for<'a, 'env> FnOnce(
+        &'env Grid<'mpi>,
+        &mut Flow<'a, 'env>,
+    ) -> Result<Pipelines<'mpi>, Fatal>,
+) -> Result<Tridiagonal<T>, Fatal> {
     let dist = matrix.distribution();
     let (nb, row_ranks, r, row_offset) = dist.rows.layout();
     let (col_nb, col_ranks, c, col_offset) = dist.cols.layout();
@@ -489,14 +667,45 @@ pub fn band_to_tridiagonal<T: TridiagScalar>(
     // d in the first half, e in the second.
     let mut tridiagonal = vec![T::Float::NEG_ZERO; 2 * n];
     let mut incoming: Vec<Vec<T>> = vec![Vec::new(); layout.ranks];
+    let mut setup_error: Option<Fatal> = None;
     let stats = {
         let local = matrix.local();
         let tridiagonal = &mut tridiagonal;
         let incoming = &mut incoming;
+        let setup_error = &mut setup_error;
         run(exec, options, move |f| {
-            submit(f, grid, layout, me, dist, local, tridiagonal, incoming);
+            let local_setup = setup_pipelines(grid, f).and_then(|pipelines| {
+                if pipelines.full.len() < 2 {
+                    return Err(Fatal::new(
+                        "band_to_tridiagonal requires at least two full-grid MPI pipelines",
+                    ));
+                }
+                let tags = TagCounter::new(grid.tag_upper_bound())?;
+                Ok((pipelines, tags))
+            });
+            let (pipelines, tags) = match grid.coordinate_result(local_setup) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    *setup_error = Some(error);
+                    return;
+                }
+            };
+            submit(
+                f,
+                &pipelines,
+                tags,
+                layout,
+                me,
+                dist,
+                local,
+                tridiagonal,
+                incoming,
+            );
         })
     };
+    if let Some(error) = setup_error {
+        return Err(error);
+    }
 
     let mut reflectors = Matrix::new(dist, T::ZERO);
     {
@@ -519,12 +728,12 @@ pub fn band_to_tridiagonal<T: TridiagScalar>(
     }
     let off_diagonal = tridiagonal[n..n + n.saturating_sub(1)].to_vec();
     tridiagonal.truncate(n);
-    Tridiagonal {
+    Ok(Tridiagonal {
         diagonal: tridiagonal,
         off_diagonal,
         reflectors,
         stats,
-    }
+    })
 }
 
 /// The task block width which was fastest, or close to it, for band widths
@@ -537,7 +746,8 @@ fn default_chunk(band: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn submit<'env, T: TridiagScalar>(
     f: &mut Flow<'_, 'env>,
-    grid: &Grid<'env>,
+    pipelines: &Pipelines<'env>,
+    tag_counter: TagCounter,
     layout: Layout,
     me: usize,
     dist: Distribution,
@@ -548,12 +758,8 @@ fn submit<'env, T: TridiagScalar>(
     let Layout { n, band, ranks, .. } = layout;
     let cols = dist.cols.layout().1;
     let width = 2 * band;
-    let pipelines = match grid.pipelines(f, 2) {
-        Ok(pipelines) => pipelines,
-        Err(error) => panic!("{error}"),
-    };
     let chain = &pipelines.full[0];
-    let tags = layout.blocks();
+    let mut tags = TagBook::new(tag_counter);
     // A diagonal entry of a Hermitian matrix is real.
     let entry = |i: usize, j: usize| {
         let x = local[(
@@ -621,7 +827,8 @@ fn submit<'env, T: TridiagScalar>(
             .collect();
         if !data.is_empty() {
             let data = f.register(data);
-            send(f, chain, to, 3 * tags, &data, None, Clone::clone);
+            let (tag, token) = tags.next_send(f, me, to);
+            send(f, chain, to, tag, &data, &[&token], Clone::clone);
         }
     }
     for from in (0..ranks).filter(|&from| from != me) {
@@ -629,6 +836,7 @@ fn submit<'env, T: TridiagScalar>(
         if len == 0 {
             continue;
         }
+        let (tag, token) = tags.next_recv(f, from, me);
         let pieces: Vec<(usize, Option<Piece<T>>, Piece<T>)> = blocks
             .iter()
             .enumerate()
@@ -639,16 +847,17 @@ fn submit<'env, T: TridiagScalar>(
                     .filter(|_| layout.owner(block) == me)
             })
             .collect();
-        let accesses: Vec<_> = pieces
+        let mut accesses: Vec<_> = pieces
             .iter()
             .flat_map(|(_, head, body)| head.iter().chain([body]).map(Data::write))
             .collect();
+        accesses.push(token.write());
         let targets = pieces.clone();
         f.comm(
             chain,
             Use::Shared,
             &accesses,
-            move |comm, _| comm.receive(from as i32, tag_of(3 * tags), vec![T::ZERO; len]),
+            move |comm, _| comm.receive(from as i32, tag, vec![T::ZERO; len]),
             move |request, ctx| {
                 let data = request.into_buffer();
                 let mut guards: HashMap<usize, _> = targets
@@ -683,19 +892,30 @@ fn submit<'env, T: TridiagScalar>(
             let next = block + 1;
             let reaches = layout.reaches_next(sweep, block);
             // The head of the next block visits this block's owner.
-            let visit = (reaches && layout.head(next) > 0).then(|| (layout.owner(next), 3 * next));
+            let visit = (reaches && layout.head(next) > 0).then(|| layout.owner(next));
             let onward = (block < layout.last_block(sweep) && layout.owner(next) != owner)
                 .then(|| layout.owner(next));
             let head_len = visit.map_or(0, |_| layout.head(next) * width);
-            if let Some((home, tag)) = visit {
+            if let Some(home) = visit {
                 if me == home {
                     let head = blocks[next].head.as_ref().expect("own head");
-                    send(f, chain, owner, tag, head, None, Clone::clone);
+                    let (tag, token) = tags.next_send(f, home, owner);
+                    send(f, chain, owner, tag, head, &[&token], Clone::clone);
                 } else if me == owner {
                     let head = blocks[next].head.as_ref().expect("visiting head");
-                    receive(f, chain, home, tag, head_len, head, None, |data, head| {
-                        *head = data;
-                    });
+                    let (tag, token) = tags.next_recv(f, home, owner);
+                    receive(
+                        f,
+                        chain,
+                        home,
+                        tag,
+                        head_len,
+                        head,
+                        &[&token],
+                        |data, head| {
+                            *head = data;
+                        },
+                    );
                 }
             }
             if me == owner {
@@ -744,20 +964,22 @@ fn submit<'env, T: TridiagScalar>(
                     );
                 });
             }
-            if let Some((home, tag)) = visit {
+            if let Some(home) = visit {
                 if me == owner {
                     let head = blocks[next].head.as_ref().expect("visiting head");
-                    send(f, chain, home, tag + 1, head, None, Clone::clone);
+                    let (tag, token) = tags.next_send(f, owner, home);
+                    send(f, chain, home, tag, head, &[&token], Clone::clone);
                 } else if me == home {
                     let head = blocks[next].head.as_ref().expect("own head");
+                    let (tag, token) = tags.next_recv(f, owner, home);
                     receive(
                         f,
                         chain,
                         owner,
-                        tag + 1,
+                        tag,
                         head_len,
                         head,
-                        None,
+                        &[&token],
                         |data, head| {
                             *head = data;
                         },
@@ -767,27 +989,29 @@ fn submit<'env, T: TridiagScalar>(
             if let Some(to) = onward {
                 if me == owner {
                     let reflector = state.as_ref().expect("reflector of this chunk");
+                    let (tag, token) = tags.next_send(f, owner, to);
                     send(
                         f,
                         chain,
                         to,
-                        3 * block + 2,
+                        tag,
                         reflector,
-                        Some(&tokens[block]),
+                        &[&tokens[block], &token],
                         |r| [r.tau].into_iter().chain(r.v.iter().copied()).collect(),
                     );
                 } else if me == to {
                     let reflector = state
                         .get_or_insert_with(|| f.register(Reflector::new(band)))
                         .clone();
+                    let (tag, token) = tags.next_recv(f, owner, to);
                     receive(
                         f,
                         chain,
                         owner,
-                        3 * block + 2,
+                        tag,
                         band + 1,
                         &reflector,
-                        Some(&tokens[block]),
+                        &[&tokens[block], &token],
                         |data: Vec<T>, r| {
                             r.tau = data[0];
                             r.v.copy_from_slice(&data[1..]);
@@ -879,20 +1103,22 @@ fn submit<'env, T: TridiagScalar>(
             }
         });
         if to != me {
-            send(f, chain, to, 3 * tags + 1, &message, None, Clone::clone);
+            let (tag, token) = tags.next_send(f, me, to);
+            send(f, chain, to, tag, &message, &[&token], Clone::clone);
         }
     }
     for from in (0..ranks).filter(|&from| from != me) {
         let len = layout.reflectors(dist, cols, from, me).count() * band;
         if len > 0 {
+            let (tag, token) = tags.next_recv(f, from, me);
             receive(
                 f,
                 chain,
                 from,
-                3 * tags + 1,
+                tag,
                 len,
                 &incoming[from],
-                None,
+                &[&token],
                 |data, incoming: &mut &mut Vec<T>| **incoming = data,
             );
         }

@@ -133,6 +133,36 @@ impl<'mpi> Grid<'mpi> {
         self.coords
     }
 
+    /// Largest point-to-point MPI tag permitted on `MPI_COMM_WORLD`, queried
+    /// once via `MPI_Comm_get_attr(MPI_TAG_UB)` when constructing the grid.
+    pub fn tag_upper_bound(&self) -> i32 {
+        self.tag_ub
+    }
+
+    /// Coordinate a fallible collective step across all ranks of the grid.
+    ///
+    /// If any rank passes `Err`, every rank returns `Err` (preserving its own
+    /// error, or reporting a peer failure if it succeeded locally), so no peer
+    /// enters subsequent collectives alone.
+    ///
+    /// # Errors
+    /// Returns the local error if `local` is `Err`, or a peer-failure error if
+    /// another rank passed `Err`.
+    pub fn coordinate_result<T>(&self, local: Result<T, Fatal>) -> Result<T, Fatal> {
+        if self.world.size() <= 1 {
+            return local;
+        }
+        let local_failed = u8::from(local.is_err());
+        let mut any_failed = 0_u8;
+        self.world
+            .all_reduce_into(&local_failed, &mut any_failed, SystemOperation::max());
+        match local {
+            Err(error) => Err(error),
+            Ok(_) if any_failed != 0 => Err(Fatal::new("collective setup failed on a peer rank")),
+            Ok(value) => Ok(value),
+        }
+    }
+
     /// Configure Flow to abort the MPI world on multi-rank fatal errors.
     pub fn flow_options(&self, mut options: Options) -> Options {
         options.multi_rank = self.shape != (1, 1);
@@ -143,8 +173,13 @@ impl<'mpi> Grid<'mpi> {
     /// Collectively create `count` independent chains for each grid direction.
     /// Call during outer submission, before submitting work on any chain.
     ///
+    /// Failures are coordinated across all ranks of the grid so that if any
+    /// rank fails validation or error-handler setup, every rank returns `Err`
+    /// without entering subsequent collectives alone.
+    ///
     /// # Errors
-    /// Returns an error for a zero count or an MPI error-handler setup failure.
+    /// Returns an error for a zero or mismatched count, an MPI error-handler
+    /// setup failure, or a setup failure on a peer rank.
     pub fn pipelines<'env>(
         &self,
         flow: &mut Flow<'_, 'env>,
@@ -153,15 +188,41 @@ impl<'mpi> Grid<'mpi> {
     where
         'mpi: 'env,
     {
-        if count == 0 {
+        let local_count = i64::try_from(count).unwrap_or(-1);
+        if self.world.size() > 1 {
+            let local_bounds = [local_count, local_count.saturating_neg()];
+            let mut global_bounds = [0_i64; 2];
+            self.world.all_reduce_into(
+                &local_bounds[..],
+                &mut global_bounds[..],
+                SystemOperation::max(),
+            );
+            let max_count = global_bounds[0];
+            let min_count = -global_bounds[1];
+            if count == 0 {
+                return Err(Fatal::new("at least one MPI pipeline is required"));
+            }
+            if local_count < 0 {
+                return Err(Fatal::new("MPI pipeline count exceeds i64::MAX"));
+            }
+            if min_count <= 0 || min_count != max_count {
+                return Err(Fatal::new(
+                    "MPI pipeline setup failed: peer rank requested an invalid or different pipeline count",
+                ));
+            }
+        } else if count == 0 {
             return Err(Fatal::new("at least one MPI pipeline is required"));
+        } else if local_count < 0 {
+            return Err(Fatal::new("MPI pipeline count exceeds i64::MAX"));
         }
-        let mut make = |base: &SimpleCommunicator| -> Result<Vec<_>, Fatal> {
+
+        let mut first_error: Option<Fatal> = None;
+        let mut duplicate_group = |base: &SimpleCommunicator| -> Vec<SimpleCommunicator> {
             (0..count)
                 .map(|_| {
                     let comm = base.duplicate();
                     // SAFETY: valid duplicate; set its local error policy before use.
-                    check(
+                    if let Err(err) = check(
                         unsafe {
                             ffi::MPI_Comm_set_errhandler(
                                 comm.as_raw(),
@@ -169,20 +230,40 @@ impl<'mpi> Grid<'mpi> {
                             )
                         },
                         "MPI_Comm_set_errhandler",
-                    )?;
-                    Ok(flow.chain(Communicator {
+                    ) && first_error.is_none()
+                    {
+                        first_error = Some(err);
+                    }
+                    comm
+                })
+                .collect()
+        };
+        let row_comms = duplicate_group(&self.row);
+        let col_comms = duplicate_group(&self.col);
+        let full_comms = duplicate_group(&self.world);
+
+        self.coordinate_result(match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        })?;
+
+        let mut wrap = |comms: Vec<SimpleCommunicator>| -> Vec<Chain<Communicator<'mpi>>> {
+            comms
+                .into_iter()
+                .map(|comm| {
+                    flow.chain(Communicator {
                         comm,
                         tag_ub: self.tag_ub,
                         _universe: self.universe,
                         _local: PhantomData,
-                    }))
+                    })
                 })
                 .collect()
         };
         Ok(Pipelines {
-            row: make(&self.row)?,
-            col: make(&self.col)?,
-            full: make(&self.world)?,
+            row: wrap(row_comms),
+            col: wrap(col_comms),
+            full: wrap(full_comms),
         })
     }
 }

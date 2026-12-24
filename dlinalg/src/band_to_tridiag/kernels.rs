@@ -18,7 +18,7 @@ use colmat::{
     },
 };
 
-use super::TridiagScalar;
+use super::{Real, TridiagScalar};
 
 /// The reflector carried by a sweep from one step to the next.
 #[derive(Debug)]
@@ -136,6 +136,59 @@ fn ger<T: TridiagScalar>(dst: MatMut<'_, T>, x: &[T], y: &[T], alpha: T) {
     );
 }
 
+/// Maximum component magnitude in the lower triangle of `a`.
+fn max_lower<T: TridiagScalar>(a: MatRef<'_, T>) -> T::Float {
+    let mut max = T::Float::ZERO;
+    for j in 0..a.ncols() {
+        for i in j..a.nrows() {
+            max = max.max_value(a[(i, j)].max_component());
+        }
+    }
+    max
+}
+
+/// Maximum component magnitude in the rectangular block `a`.
+fn max_rect<T: TridiagScalar>(a: MatRef<'_, T>) -> T::Float {
+    let mut max = T::Float::ZERO;
+    for j in 0..a.ncols() {
+        for i in 0..a.nrows() {
+            max = max.max_value(a[(i, j)].max_component());
+        }
+    }
+    max
+}
+
+/// Scale the lower triangle of `a` by `factor`.
+fn scale_lower<T: TridiagScalar>(mut a: MatMut<'_, T>, factor: T::Float) {
+    for j in 0..a.ncols() {
+        for i in j..a.nrows() {
+            a[(i, j)] = a[(i, j)].scale_real(factor);
+        }
+    }
+}
+
+/// Scale every entry of the rectangular block `a` by `factor`.
+fn scale_rect<T: TridiagScalar>(mut a: MatMut<'_, T>, factor: T::Float) {
+    for j in 0..a.ncols() {
+        for i in 0..a.nrows() {
+            a[(i, j)] = a[(i, j)].scale_real(factor);
+        }
+    }
+}
+
+/// Choose an exact power-of-two `(down_or_up, inverse)` pair when `max` is
+/// large enough to risk intermediate overflow or small enough to risk
+/// underflow. Returns `None` when no scaling is needed.
+fn scale_factors<F: Real>(max: F) -> Option<(F, F)> {
+    if max > F::OVERFLOW_THRESHOLD {
+        Some((F::SCALE_DOWN, F::SCALE_UP))
+    } else if max > F::ZERO && max < F::UNDERFLOW_THRESHOLD {
+        Some((F::SCALE_UP, F::SCALE_DOWN))
+    } else {
+        None
+    }
+}
+
 /// One step on the `n` compact columns from the first row of the reflector on,
 /// `n` being its size; `m` rows of the band follow the diagonal block. The
 /// first `n1 >= 1` columns are in `head` and the others in `tail`, as when the
@@ -155,86 +208,129 @@ pub(crate) fn step<T: TridiagScalar>(
     let n2 = n - n1;
     let tau = reflector.tau;
     let w = &mut work.w;
-    {
-        let v = &reflector.v[..n];
-        let (v1, v2) = v.split_at(n1);
-        // w = tau A v - tau/2 (w^H v) v, from the lower triangle.
-        w[..n].fill(T::ZERO);
-        {
-            let (w1, w2) = w[..n].split_at_mut(n1);
-            hemv(w1, block(head, n1, n1, band).as_ref(), v1, tau);
-            if n2 > 0 {
-                let a21 = block(&mut head[n1..], n2, n1, band);
-                matmul(
-                    vector_mut(w1),
-                    Accum::Add,
-                    a21.as_ref().adjoint(),
-                    vector(v2),
-                    tau,
-                    Par::Seq,
-                );
-                matmul(
-                    vector_mut(w2),
-                    Accum::Add,
-                    a21.as_ref(),
-                    vector(v1),
-                    tau,
-                    Par::Seq,
-                );
-                hemv(w2, block(tail, n2, n2, band).as_ref(), v2, tau);
-            }
-        }
-        let mut dot = [T::ZERO];
-        matmul(
-            vector_mut(&mut dot),
-            Accum::Replace,
-            vector(&w[..n]).adjoint(),
-            vector(v),
-            T::ONE,
-            Par::Seq,
-        );
-        let factor = T::MINUS_HALF * dot[0] * tau;
-        for (w, &v) in w[..n].iter_mut().zip(v) {
-            *w += factor * v;
-        }
-        // A -= w v^H + v w^H.
-        let (w1, w2) = w[..n].split_at(n1);
-        her2(block(head, n1, n1, band), w1, v1);
+    if !tau.is_zero() {
+        let mut max_diag = max_lower(block(head, n1, n1, band).as_ref());
         if n2 > 0 {
-            let mut a21 = block(&mut head[n1..], n2, n1, band);
-            ger(a21.as_mut(), w2, v1, T::MINUS_ONE);
-            ger(a21, v2, w1, T::MINUS_ONE);
-            her2(block(tail, n2, n2, band), w2, v2);
+            max_diag = max_diag
+                .max_value(max_rect(block(&mut head[n1..], n2, n1, band).as_ref()))
+                .max_value(max_lower(block(tail, n2, n2, band).as_ref()));
+        }
+        if max_diag > T::Float::ZERO {
+            let rescale = scale_factors(max_diag);
+            if let Some((to_work, _)) = rescale {
+                scale_lower(block(head, n1, n1, band), to_work);
+                if n2 > 0 {
+                    scale_rect(block(&mut head[n1..], n2, n1, band), to_work);
+                    scale_lower(block(tail, n2, n2, band), to_work);
+                }
+            }
+            let v = &reflector.v[..n];
+            let (v1, v2) = v.split_at(n1);
+            // w = tau A v - tau/2 (w^H v) v, from the lower triangle.
+            w[..n].fill(T::ZERO);
+            {
+                let (w1, w2) = w[..n].split_at_mut(n1);
+                hemv(w1, block(head, n1, n1, band).as_ref(), v1, tau);
+                if n2 > 0 {
+                    let a21 = block(&mut head[n1..], n2, n1, band);
+                    matmul(
+                        vector_mut(w1),
+                        Accum::Add,
+                        a21.as_ref().adjoint(),
+                        vector(v2),
+                        tau,
+                        Par::Seq,
+                    );
+                    matmul(
+                        vector_mut(w2),
+                        Accum::Add,
+                        a21.as_ref(),
+                        vector(v1),
+                        tau,
+                        Par::Seq,
+                    );
+                    hemv(w2, block(tail, n2, n2, band).as_ref(), v2, tau);
+                }
+            }
+            let mut dot = [T::ZERO];
+            matmul(
+                vector_mut(&mut dot),
+                Accum::Replace,
+                vector(&w[..n]).adjoint(),
+                vector(v),
+                T::ONE,
+                Par::Seq,
+            );
+            let factor = T::MINUS_HALF * dot[0] * tau;
+            for (w, &v) in w[..n].iter_mut().zip(v) {
+                *w += factor * v;
+            }
+            // A -= w v^H + v w^H.
+            let (w1, w2) = w[..n].split_at_mut(n1);
+            her2(block(head, n1, n1, band), w1, v1);
+            if n2 > 0 {
+                let mut a21 = block(&mut head[n1..], n2, n1, band);
+                ger(a21.as_mut(), w2, v1, T::MINUS_ONE);
+                ger(a21, v2, w1, T::MINUS_ONE);
+                her2(block(tail, n2, n2, band), w2, v2);
+            }
+            if let Some((_, back)) = rescale {
+                scale_lower(block(head, n1, n1, band), back);
+                if n2 > 0 {
+                    scale_rect(block(&mut head[n1..], n2, n1, band), back);
+                    scale_lower(block(tail, n2, n2, band), back);
+                }
+            }
         }
     }
     if m == 0 {
         return;
     }
     // Rows below the diagonal block, from the right.
-    {
-        let (v1, v2) = reflector.v[..n].split_at(n1);
-        w[..m].fill(T::ZERO);
-        matmul(
-            vector_mut(&mut w[..m]),
-            Accum::Add,
-            block(&mut head[n..], m, n1, band).as_ref(),
-            vector(v1),
-            T::ONE,
-            Par::Seq,
-        );
+    if !tau.is_zero() {
+        let mut max_below = max_rect(block(&mut head[n..], m, n1, band).as_ref());
         if n2 > 0 {
+            max_below =
+                max_below.max_value(max_rect(block(&mut tail[n - n1..], m, n2, band).as_ref()));
+        }
+        if max_below > T::Float::ZERO {
+            let rescale = scale_factors(max_below);
+            if let Some((to_work, _)) = rescale {
+                scale_rect(block(&mut head[n..], m, n1, band), to_work);
+                if n2 > 0 {
+                    scale_rect(block(&mut tail[n - n1..], m, n2, band), to_work);
+                }
+            }
+            let (v1, v2) = reflector.v[..n].split_at(n1);
+            w[..m].fill(T::ZERO);
             matmul(
                 vector_mut(&mut w[..m]),
                 Accum::Add,
-                block(&mut tail[n - n1..], m, n2, band).as_ref(),
-                vector(v2),
+                block(&mut head[n..], m, n1, band).as_ref(),
+                vector(v1),
                 T::ONE,
                 Par::Seq,
             );
-        }
-        ger(block(&mut head[n..], m, n1, band), &w[..m], v1, -tau);
-        if n2 > 0 {
-            ger(block(&mut tail[n - n1..], m, n2, band), &w[..m], v2, -tau);
+            if n2 > 0 {
+                matmul(
+                    vector_mut(&mut w[..m]),
+                    Accum::Add,
+                    block(&mut tail[n - n1..], m, n2, band).as_ref(),
+                    vector(v2),
+                    T::ONE,
+                    Par::Seq,
+                );
+            }
+            ger(block(&mut head[n..], m, n1, band), &w[..m], v1, -tau);
+            if n2 > 0 {
+                ger(block(&mut tail[n - n1..], m, n2, band), &w[..m], v2, -tau);
+            }
+            if let Some((_, back)) = rescale {
+                scale_rect(block(&mut head[n..], m, n1, band), back);
+                if n2 > 0 {
+                    scale_rect(block(&mut tail[n - n1..], m, n2, band), back);
+                }
+            }
         }
     }
     if m == 1 {
@@ -244,8 +340,19 @@ pub(crate) fn step<T: TridiagScalar>(
     reflector.generate(&mut head[n..n + m]);
     let v = &reflector.v[..m];
     let factor = -reflector.tau.conjugated();
+    if factor.is_zero() {
+        return;
+    }
     // H^H on the other columns, part by part.
     let left = |mut a: MatMut<'_, T>, w: &mut [T]| {
+        let max_a = max_rect(a.as_ref());
+        if max_a == T::Float::ZERO {
+            return;
+        }
+        let rescale = scale_factors(max_a);
+        if let Some((to_work, _)) = rescale {
+            scale_rect(a.as_mut(), to_work);
+        }
         matmul(
             vector_mut(w),
             Accum::Replace,
@@ -255,6 +362,9 @@ pub(crate) fn step<T: TridiagScalar>(
             Par::Seq,
         );
         ger(a.as_mut(), v, w, factor);
+        if let Some((_, back)) = rescale {
+            scale_rect(a, back);
+        }
     };
     if n1 > 1 {
         let rest = &mut head[n + 2 * band - 1..];

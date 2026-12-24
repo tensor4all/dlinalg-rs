@@ -1,12 +1,12 @@
-//! Distributed band to tridiagonal test, launched with 1, 4 or 6 ranks under a
-//! timeout. `Q T Q^H` is rebuilt from the tridiagonal matrix and the stored
-//! reflectors in `Complex64` and compared with the band matrix.
+//! Distributed band to tridiagonal test, launched with 1, 2, 4 or 6 ranks
+//! under a timeout. `Q T Q^H` is rebuilt from the tridiagonal matrix and the
+//! stored reflectors in `Complex64` and compared with the band matrix.
 
 use dlinalg::{
     Axis, BulgeBlocks, Distribution, MatrixMut, TridiagScalar, Tridiagonal, band_to_tridiagonal,
-    mpi::Grid, reduction_to_band,
+    band_to_tridiagonal_with_pipelines, mpi::Grid, reduction_to_band,
 };
-use dlinalg_flow::Options;
+use dlinalg_flow::{Fatal, Options};
 use mpi::{
     collective::SystemOperation, environment::Threading, topology::SimpleCommunicator, traits::*,
 };
@@ -186,7 +186,7 @@ fn reduce<T: Element>(
         chunk: case.chunk,
         distributed: case.dealt,
     };
-    let result = band_to_tridiagonal(exec, options, grid, &matrix, case.band, blocks);
+    let result = band_to_tridiagonal(exec, options, grid, &matrix, case.band, blocks).unwrap();
     assert_eq!(bits(&local), before, "input changed: {case:?}");
     result
 }
@@ -448,6 +448,24 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
                 );
                 assert_eq!(all_bits(&output), reference, "{case:?} budget {budget}");
             }
+            // Mixed execution across ranks: even ranks run inline while odd
+            // ranks run on a team of `budget` participants, compared bitwise.
+            if world.size() > 1 {
+                let mixed_serial = world.rank() % 2 == 0;
+                let expected_participants = if mixed_serial { 1 } else { budget };
+                let output = reduce::<T>(grid, &mut exec, mixed_serial, case, Input::Random);
+                assert_eq!(
+                    output.stats.participants,
+                    expected_participants,
+                    "{case:?} mixed on rank {}",
+                    world.rank()
+                );
+                assert_eq!(
+                    all_bits(&output),
+                    reference,
+                    "{case:?} mixed budget {budget}"
+                );
+            }
         }
     }
 
@@ -481,7 +499,8 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
             chunk: case.chunk,
             distributed: case.dealt,
         },
-    );
+    )
+    .unwrap();
     // Its band is a unitary transform of the input: compare the invariants
     // trace and Frobenius norm.
     let full = gather::<T>(world, dist, |li, lj| {
@@ -552,22 +571,209 @@ fn check_larfg_near_limit<T: Element>() {
     }
 }
 
+/// Full-reduction regression for the real 3x3 band-2 matrix with first-column
+/// tail `[0.25, 0.125]` and trailing block `0.75 * MAX * I`. Unscaled
+/// `tau * A * v` overflows even though the trailing block is invariant under
+/// the reflector and the reduced tridiagonal matrix is representable.
+fn check_near_max_trailing_block<T: Element>(
+    world: &SimpleCommunicator,
+    grid: &Grid<'_>,
+    pool: &Pool,
+) {
+    assert!(!T::COMPLEX);
+    let big = 0.75 * T::MAX;
+    let tail0 = 0.25_f64;
+    let tail1 = 0.125_f64;
+    let expected_off0 = -(tail0 * tail0 + tail1 * tail1).sqrt();
+
+    let mut exec = Exec::new(pool, 2).unwrap();
+    for test_case in [
+        case((3, 2, 2, 2), 2, 2, true),
+        case((3, 4, 4, 2), 2, 2, false),
+        case((3, 4, 4, 2), 4, 4, true),
+    ] {
+        let dist = distribution(grid, test_case);
+        let (rows, cols) = dist.local_shape();
+        let ld = rows.max(1);
+        let mut local = vec![sentinel::<T>(); ld * cols];
+        for lj in 0..cols {
+            let j = dist.cols.global_element(lj).unwrap();
+            for li in 0..rows {
+                let i = dist.rows.global_element(li).unwrap();
+                if i >= j && i - j <= test_case.band {
+                    let val = match (i, j) {
+                        (0, 0) | (2, 1) => 0.0,
+                        (1, 0) => tail0,
+                        (2, 0) => tail1,
+                        (1, 1) | (2, 2) => big,
+                        _ => unreachable!(),
+                    };
+                    local[li + lj * ld] = T::new(val, 0.0);
+                }
+            }
+        }
+        let matrix = MatrixMut::from_scalapack(dist, &mut local, ld);
+        let blocks = BulgeBlocks {
+            chunk: test_case.chunk,
+            distributed: test_case.dealt,
+        };
+        let out = band_to_tridiagonal(
+            &mut exec,
+            Options::default(),
+            grid,
+            &matrix,
+            test_case.band,
+            blocks,
+        )
+        .unwrap();
+
+        let d: Vec<f64> = out.diagonal.iter().map(|&x| T::wide_real(x)).collect();
+        let e: Vec<f64> = out.off_diagonal.iter().map(|&x| T::wide_real(x)).collect();
+        assert_eq!(d.len(), 3);
+        assert_eq!(e.len(), 2);
+        for &x in d.iter().chain(&e) {
+            assert!(
+                x.is_finite(),
+                "non-finite tridiagonal entry: d={d:?} e={e:?}"
+            );
+        }
+        let refl = out.reflectors.local();
+        for j in 0..refl.ncols() {
+            for i in 0..refl.nrows() {
+                let w = refl[(i, j)].wide();
+                assert!(w.re.is_finite() && w.im.is_finite(), "non-finite reflector");
+            }
+        }
+        // Replicas agree across all ranks.
+        let mut root_d = d.clone();
+        let mut root_e = e.clone();
+        world.process_at_rank(0).broadcast_into(&mut root_d[..]);
+        world.process_at_rank(0).broadcast_into(&mut root_e[..]);
+        assert_eq!(d, root_d);
+        assert_eq!(e, root_e);
+
+        assert_eq!(d[0], 0.0, "d[0] changed: {d:?}");
+        let off0_tol = 100.0 * 3.0 * T::EPS * expected_off0.abs();
+        assert!(
+            (e[0] - expected_off0).abs() <= off0_tol,
+            "e[0]={} expected={expected_off0}",
+            e[0]
+        );
+        // Trailing 2x2 block 0.75 * MAX * I is unchanged within tolerance.
+        let big_tol = 100.0 * 3.0 * T::EPS * big;
+        assert!((d[1] - big).abs() <= big_tol, "d[1]={} big={big}", d[1]);
+        assert!((d[2] - big).abs() <= big_tol, "d[2]={} big={big}", d[2]);
+        assert!(e[1].abs() <= big_tol, "e[1]={} big_tol={big_tol}", e[1]);
+    }
+}
+
+/// Exercise MPI pipeline setup errors across ranks without panicking locally
+/// or leaving any peer hanging in a subsequent collective.
+fn check_pipeline_setup_error(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
+    let test_case = case((8, 4, 4, 2), 2, 2, true);
+    let dist = distribution(grid, test_case);
+    let (rows, cols) = dist.local_shape();
+    let ld = rows.max(1);
+    let mut local = vec![0.0_f64; ld * cols];
+    let matrix = MatrixMut::from_scalapack(dist, &mut local, ld);
+    let blocks = BulgeBlocks {
+        chunk: test_case.chunk,
+        distributed: test_case.dealt,
+    };
+    let mut exec = Exec::new(pool, 2).unwrap();
+    let rank = world.rank();
+
+    // 1. Asymmetric pipeline count: rank 0 asks for 0 pipelines (invalid),
+    //    peers ask for 2. Every rank must return Err without entering
+    //    MPI_Comm_dup or any subsequent collective alone.
+    let err = band_to_tridiagonal_with_pipelines(
+        &mut exec,
+        Options::default(),
+        grid,
+        &matrix,
+        test_case.band,
+        blocks,
+        |grid, f| grid.pipelines(f, if rank == 0 { 0 } else { 2 }),
+    )
+    .expect_err("asymmetric zero pipeline count must fail on all ranks");
+    assert!(!err.to_string().is_empty());
+
+    // 2. Rank-local setup failure after duplicating pipelines: simulates an
+    //    error on rank 0 while peers succeed. Coordination must prevent peers
+    //    from entering the band_to_tridiagonal collectives.
+    let err = band_to_tridiagonal_with_pipelines(
+        &mut exec,
+        Options::default(),
+        grid,
+        &matrix,
+        test_case.band,
+        blocks,
+        |grid, f| {
+            let pipelines = grid.pipelines(f, 2)?;
+            if rank == 0 {
+                Err(Fatal::new("simulated rank-0 pipeline setup failure"))
+            } else {
+                Ok(pipelines)
+            }
+        },
+    )
+    .expect_err("rank-local pipeline setup failure must fail on all ranks");
+    assert!(!err.to_string().is_empty());
+
+    // 3. Too few full-grid pipelines on all ranks (1 < 2).
+    let err = band_to_tridiagonal_with_pipelines(
+        &mut exec,
+        Options::default(),
+        grid,
+        &matrix,
+        test_case.band,
+        blocks,
+        |grid, f| grid.pipelines(f, 1),
+    )
+    .expect_err("single pipeline must fail on all ranks");
+    assert!(!err.to_string().is_empty());
+
+    // Confirm no peer is stuck and subsequent collectives succeed cleanly.
+    world.barrier();
+    let ok = band_to_tridiagonal(
+        &mut exec,
+        Options::default(),
+        grid,
+        &matrix,
+        test_case.band,
+        blocks,
+    )
+    .expect("normal reduction after coordinated setup failure must succeed");
+    assert_eq!(ok.diagonal.len(), test_case.n);
+}
+
 fn main() {
     let (universe, _) =
         mpi::initialize_with_threading(Threading::Funneled).expect("initialize MPI");
     let world = universe.world();
     let (r, c) = match world.size() {
         1 => (1, 1),
+        2 => (1, 2),
         4 => (2, 2),
         6 => (2, 3),
         n => panic!("unsupported MPI size {n}"),
     };
     let grid = Grid::new(&universe, r, c).unwrap();
+    // MPI guarantees MPI_TAG_UB >= 32767; band_to_tridiagonal keeps a safety
+    // margin below this bound.
+    assert!(
+        grid.tag_upper_bound() >= 32_767,
+        "unexpected MPI_TAG_UB {}",
+        grid.tag_upper_bound()
+    );
     let pool = Pool::builder()
         .threads(4)
         .acquire_timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap();
+    check_pipeline_setup_error(&world, &grid, &pool);
+    check_near_max_trailing_block::<f32>(&world, &grid, &pool);
+    check_near_max_trailing_block::<f64>(&world, &grid, &pool);
     check_larfg_near_limit::<f32>();
     check_larfg_near_limit::<f64>();
     check_larfg_near_limit::<Complex32>();

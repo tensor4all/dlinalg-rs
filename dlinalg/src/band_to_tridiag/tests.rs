@@ -1,6 +1,9 @@
 use colmat::{c32, c64};
 
-use super::TridiagScalar;
+use super::{
+    MAX_TAG_WINDOW, TAG_MARGIN, TagCounter, TridiagScalar,
+    kernels::{Reflector, Work, step},
+};
 
 /// Largest power of two not exceeding the maximum `|re|` or `|im|` of `v`, or
 /// `1.0` for zero/non-finite inputs. Scaling by a power of two preserves
@@ -261,4 +264,159 @@ fn larfg_zero_tail_and_real_head_is_noop() {
     let mut z = [c64::new(f64::MAX, 0.0), c64::new(0.0, 0.0)];
     assert_eq!(c64::larfg(&mut z), c64::new(0.0, 0.0));
     assert_eq!(z, [c64::new(f64::MAX, 0.0), c64::new(0.0, 0.0)]);
+}
+
+#[test]
+fn tag_counter_stays_within_margin_and_wraps() {
+    assert!(TagCounter::new(TAG_MARGIN - 1).is_err());
+    assert!(TagCounter::new(0).is_err());
+    assert!(TagCounter::new(-1).is_err());
+
+    // Exact minimum valid MPI_TAG_UB = TAG_MARGIN yields only tag 0.
+    let mut tiny = TagCounter::new(TAG_MARGIN).unwrap();
+    for _ in 0..10 {
+        assert_eq!(tiny.next(), 0);
+    }
+
+    // Small tag_ub below MAX_TAG_WINDOW wraps at tag_ub - TAG_MARGIN + 1.
+    let small_ub = TAG_MARGIN + 9;
+    let mut small = TagCounter::new(small_ub).unwrap();
+    for i in 0..50 {
+        let tag = small.next();
+        assert!((0..=small_ub - TAG_MARGIN).contains(&tag));
+        assert_eq!(tag, i % 10);
+    }
+
+    // Standard MPI minimum (32767) and i32::MAX wrap modulo MAX_TAG_WINDOW
+    // and never exceed tag_ub - TAG_MARGIN.
+    for ub in [32_767, i32::MAX] {
+        let mut counter = TagCounter::new(ub).unwrap();
+        let limit = ub - TAG_MARGIN;
+        for i in 0..(MAX_TAG_WINDOW * 3 + 17) {
+            let tag = counter.next();
+            assert!((0..=limit).contains(&tag));
+            assert_eq!(tag, i % MAX_TAG_WINDOW);
+        }
+    }
+}
+
+#[test]
+fn step_near_max_trailing_block_avoids_overflow() {
+    // Real 3x3 band-2: first-column tail [0.25, 0.125], trailing 2x2 = 0.75 * MAX * I.
+    // f32 (both contiguous and split across head/tail)
+    for n1 in [2usize, 1] {
+        let band = 2usize;
+        let width = 2 * band;
+        let big = 0.75_f32 * f32::MAX;
+        let mut col0 = [0.0_f32, 0.25, 0.125, 0.0];
+        let mut reflector = Reflector::<f32>::new(band);
+        reflector.start(&mut col0, 2);
+        let mut work = Work::<f32>::new(band);
+        let (mut head, mut tail) = if n1 == 2 {
+            (vec![big, 0.0, 0.0, 0.0, big, 0.0, 0.0, 0.0], vec![])
+        } else {
+            (vec![big, 0.0, 0.0, 0.0], vec![big, 0.0, 0.0, 0.0])
+        };
+        step(
+            &mut head,
+            &mut tail,
+            n1,
+            band,
+            2,
+            0,
+            &mut reflector,
+            &mut work,
+        );
+        let (d1, e1, d2) = if n1 == 2 {
+            (head[0], head[1], head[width])
+        } else {
+            (head[0], head[1], tail[0])
+        };
+        assert!(d1.is_finite() && e1.is_finite() && d2.is_finite());
+        let tol = 16.0 * f32::EPSILON * big;
+        assert!((d1 - big).abs() <= tol, "d1={d1} big={big}");
+        assert!((d2 - big).abs() <= tol, "d2={d2} big={big}");
+        assert!(e1.abs() <= tol, "e1={e1}");
+    }
+
+    // f64 (both contiguous and split across head/tail)
+    for n1 in [2usize, 1] {
+        let band = 2usize;
+        let width = 2 * band;
+        let big = 0.75_f64 * f64::MAX;
+        let mut col0 = [0.0_f64, 0.25, 0.125, 0.0];
+        let mut reflector = Reflector::<f64>::new(band);
+        reflector.start(&mut col0, 2);
+        let mut work = Work::<f64>::new(band);
+        let (mut head, mut tail) = if n1 == 2 {
+            (vec![big, 0.0, 0.0, 0.0, big, 0.0, 0.0, 0.0], vec![])
+        } else {
+            (vec![big, 0.0, 0.0, 0.0], vec![big, 0.0, 0.0, 0.0])
+        };
+        step(
+            &mut head,
+            &mut tail,
+            n1,
+            band,
+            2,
+            0,
+            &mut reflector,
+            &mut work,
+        );
+        let (d1, e1, d2) = if n1 == 2 {
+            (head[0], head[1], head[width])
+        } else {
+            (head[0], head[1], tail[0])
+        };
+        assert!(d1.is_finite() && e1.is_finite() && d2.is_finite());
+        let tol = 16.0 * f64::EPSILON * big;
+        assert!((d1 - big).abs() <= tol, "d1={d1} big={big}");
+        assert!((d2 - big).abs() <= tol, "d2={d2} big={big}");
+        assert!(e1.abs() <= tol, "e1={e1}");
+    }
+
+    // Complex c64 with trailing 0.75 * MAX * I
+    {
+        let band = 2usize;
+        let width = 2 * band;
+        let big = 0.75_f64 * f64::MAX;
+        let mut col0 = [
+            c64::new(0.0, 0.0),
+            c64::new(0.25, -0.125),
+            c64::new(0.125, 0.0625),
+            c64::new(0.0, 0.0),
+        ];
+        let mut reflector = Reflector::<c64>::new(band);
+        reflector.start(&mut col0, 2);
+        let mut work = Work::<c64>::new(band);
+        let mut head = vec![
+            c64::new(big, 0.0),
+            c64::new(0.0, 0.0),
+            c64::new(0.0, 0.0),
+            c64::new(0.0, 0.0),
+            c64::new(big, 0.0),
+            c64::new(0.0, 0.0),
+            c64::new(0.0, 0.0),
+            c64::new(0.0, 0.0),
+        ];
+        let mut tail = vec![];
+        step(
+            &mut head,
+            &mut tail,
+            2,
+            band,
+            2,
+            0,
+            &mut reflector,
+            &mut work,
+        );
+        let (d1, e1, d2) = (head[0], head[1], head[width]);
+        assert!(d1.re.is_finite() && d1.im == 0.0);
+        assert!(d2.re.is_finite() && d2.im == 0.0);
+        assert!(e1.re.is_finite() && e1.im.is_finite());
+        let tol = 16.0 * f64::EPSILON * big;
+        assert!((d1.re - big).abs() <= tol, "d1={d1:?} big={big}");
+        assert!((d2.re - big).abs() <= tol, "d2={d2:?} big={big}");
+        assert!(e1.re.abs() <= tol && e1.im.abs() <= tol, "e1={e1:?}");
+    }
 }

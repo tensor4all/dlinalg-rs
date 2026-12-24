@@ -1,8 +1,12 @@
 //! Speed of the chunked task graph against a sequential run and against one
-//! thread per sweep, on one rank (issue #10). Not part of the test suite:
+//! thread per sweep, on one rank (issue #10).
+//!
+//! Run with pinned cores, for example:
 //!
 //! ```sh
-//! cargo test --release -p dlinalg --features mpi --lib -- --ignored --nocapture
+//! taskset -c 0-3 env DLINALG_B2T_N=8192 DLINALG_B2T_THREADS=4 \
+//!   DLINALG_B2T_BANDS=16,32,64,128 \
+//!   cargo bench --locked -p dlinalg --features mpi --bench band_to_tridiag
 //! ```
 //!
 //! `DLINALG_B2T_N`, `DLINALG_B2T_BANDS` (comma separated) and
@@ -14,38 +18,47 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use dlinalg::{
+    Axis, BulgeBlocks, Distribution, MatrixMut, Real, TridiagScalar, band_to_tridiagonal, mpi::Grid,
+};
 use dlinalg_flow::Options;
 use mpi::environment::Threading;
 use threadteam::{Exec, Pool};
 
-use super::{
-    BulgeBlocks, Layout, band_to_tridiagonal,
-    kernels::{Reflector, Work, step},
-};
-use crate::{Axis, Distribution, MatrixMut, mpi::Grid};
+#[path = "../src/band_to_tridiag/kernels.rs"]
+mod kernels;
+
+use kernels::{Reflector, Work, step};
 
 fn entry(i: usize, j: usize) -> f64 {
     let x = (i as u64 * 1009 + j as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (x >> 40) as f64 / (1u64 << 24) as f64 - 0.5
 }
 
+fn sweeps_real(n: usize) -> usize {
+    n.saturating_sub(2)
+}
+
+fn steps_of(n: usize, band: usize, sweep: usize) -> usize {
+    if band == 1 || sweep + 2 == n {
+        1
+    } else {
+        (n - sweep - 2).div_ceil(band)
+    }
+}
+
 /// One thread per sweep at a time, waiting on the progress of the sweep before
 /// it, as DLA-Future does. The band is shared under one lock per block of
 /// `band` columns, which a step takes in order. Returns the diagonal.
 fn thread_per_sweep(n: usize, band: usize, threads: usize) -> Vec<f64> {
-    let layout = Layout {
-        n,
-        band,
-        chunk: band,
-        group: 1,
-        ranks: 1,
-        complex: false,
-    };
     let width = 2 * band;
-    let blocks: Vec<Mutex<Vec<f64>>> = (0..layout.blocks())
+    let num_blocks = n.div_ceil(band);
+    let blocks: Vec<Mutex<Vec<f64>>> = (0..num_blocks)
         .map(|block| {
-            let mut data = vec![0.0; layout.len(block) * width];
-            for (j, column) in (layout.start(block)..).zip(data.chunks_exact_mut(width)) {
+            let start = block * band;
+            let len = band.min(n - start);
+            let mut data = vec![0.0; len * width];
+            for (j, column) in (start..).zip(data.chunks_exact_mut(width)) {
                 for (i, x) in (j..n.min(j + band + 1)).zip(column) {
                     *x = entry(i, j);
                 }
@@ -53,7 +66,7 @@ fn thread_per_sweep(n: usize, band: usize, threads: usize) -> Vec<f64> {
             Mutex::new(data)
         })
         .collect();
-    let sweeps = layout.sweeps();
+    let sweeps = sweeps_real(n);
     let done: Vec<AtomicUsize> = (0..sweeps).map(|_| AtomicUsize::new(0)).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -71,7 +84,7 @@ fn thread_per_sweep(n: usize, band: usize, threads: usize) -> Vec<f64> {
                         if sweep == 0 {
                             return;
                         }
-                        let steps = steps.min(layout.steps(sweep - 1));
+                        let steps = steps.min(steps_of(n, band, sweep - 1));
                         let mut spins = 0u32;
                         while done[sweep - 1].load(Ordering::Acquire) < steps {
                             spins += 1;
@@ -88,9 +101,9 @@ fn thread_per_sweep(n: usize, band: usize, threads: usize) -> Vec<f64> {
                         let at = sweep % band * width;
                         reflector.start(&mut block[at..at + width], band.min(n - sweep - 1));
                     }
-                    for k in 0..layout.steps(sweep) {
+                    for k in 0..steps_of(n, band, sweep) {
                         wait(k + 2);
-                        let j = layout.step_col(sweep, k);
+                        let j = sweep + 1 + k * band;
                         let len = band.min(n - j);
                         let below = band.min(n.saturating_sub(band + j));
                         let block = j / band;
@@ -165,16 +178,14 @@ fn close(a: &[f64], b: &[f64]) {
     }
 }
 
-#[test]
-#[ignore = "a measurement, not a check"]
-fn speed_of_block_widths() {
+fn main() {
     let number = |name: &str, default: usize| {
         std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
     };
     let n = number("DLINALG_B2T_N", 4096);
-    let threads = number("DLINALG_B2T_THREADS", 8);
+    let threads = number("DLINALG_B2T_THREADS", 4);
     let bands: Vec<usize> = std::env::var("DLINALG_B2T_BANDS").map_or_else(
-        |_| vec![16, 64],
+        |_| vec![16, 32, 64, 128],
         |v| v.split(',').map(|b| b.parse().expect("a band")).collect(),
     );
     let (universe, _) =
@@ -204,7 +215,8 @@ fn speed_of_block_widths() {
                 chunk: Some(chunk),
                 distributed: None,
             };
-            let result = band_to_tridiagonal(&mut exec, options, &grid, &matrix, band, blocks);
+            let result =
+                band_to_tridiagonal(&mut exec, options, &grid, &matrix, band, blocks).unwrap();
             assert_eq!(result.stats.participants, budget);
             result.diagonal
         };
