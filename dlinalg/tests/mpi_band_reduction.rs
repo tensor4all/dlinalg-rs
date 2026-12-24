@@ -3,7 +3,7 @@
 //! only, in `Complex64`, independently of the factorization's `T` factor.
 
 use dlinalg::{Axis, BandScalar, Distribution, MatrixMut, mpi::Grid, reduction_to_band};
-use dlinalg_flow::Options;
+use dlinalg_flow::{Options, Stats};
 use mpi::{
     collective::SystemOperation, environment::Threading, topology::SimpleCommunicator, traits::*,
 };
@@ -77,6 +77,9 @@ enum Input {
     Banded,
     /// Nothing to annihilate at all.
     Diagonal,
+    /// A first column of large entries whose squared norm is still finite in
+    /// single precision; zero elsewhere.
+    Large,
 }
 
 /// Entry of the Hermitian input, from a fixed pseudo-random sequence.
@@ -87,9 +90,13 @@ fn entry<T: Element>(input: Input, case: Case, i: usize, j: usize) -> T {
         Input::ZeroColumns => [0, 3, 4].contains(&row) || [0, 3, 4].contains(&col),
         Input::Banded => row - col > case.band,
         Input::Diagonal => row != col,
+        Input::Large => col != 0 || row == 0,
     };
     if zero {
         return T::ZERO;
+    }
+    if input == Input::Large {
+        return T::new(8e18, 0.0);
     }
     let value = |salt: u64| {
         let mut x = (row as u64 * 1009 + col as u64 + salt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -114,6 +121,7 @@ fn sentinel<T: Element>() -> T {
 struct Output<T> {
     local: Vec<T>,
     taus: Vec<Vec<T>>,
+    stats: Stats,
 }
 
 fn distribution(grid: &Grid<'_>, case: Case) -> Distribution {
@@ -167,6 +175,7 @@ fn reduce<T: Element>(
     Output {
         local,
         taus: result.taus,
+        stats: result.stats,
     }
 }
 
@@ -334,6 +343,10 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
         let output = reduce::<T>(grid, &mut exec, false, case, Input::Random);
         verify(world, grid, case, Input::Random, &output);
     }
+    // One reflector with head and tail 8e18: the reciprocal must not overflow.
+    let large = case(3, 2, 2, 1, false);
+    let output = reduce::<T>(grid, &mut exec, false, large, Input::Large);
+    verify(world, grid, large, Input::Large, &output);
     if !thorough {
         return;
     }
@@ -349,9 +362,18 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
     for case in [case(17, 4, 4, 2, false), case(17, 4, 4, 4, false)] {
         let reference = reduce::<T>(grid, &mut exec, true, case, Input::Random);
         verify(world, grid, case, Input::Random, &reference);
+        assert_eq!(reference.stats.participants, 1, "{case:?} inline");
         for budget in [2, 4] {
             let mut exec = Exec::new(pool, budget).unwrap();
             let output = reduce::<T>(grid, &mut exec, false, case, Input::Random);
+            // A refused team falls back to serial, which would compare inline
+            // against inline.
+            assert_eq!(
+                output.stats.participants,
+                budget,
+                "{case:?} on rank {}",
+                world.rank()
+            );
             assert_eq!(
                 bits(&output.local),
                 bits(&reference.local),

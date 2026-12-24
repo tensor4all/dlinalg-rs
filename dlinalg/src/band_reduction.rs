@@ -101,7 +101,12 @@ macro_rules! complex_scalar {
                     -norm
                 };
                 let y = <$t>::new(y, 0.0);
-                Some((y, (y - x0) / y.re, (x0 - y).inv()))
+                // `1 / (x0 - y)`, scaled by the larger part: the squared
+                // modulus of `x0 - y` can overflow while `squares` is finite.
+                let d = x0 - y;
+                let scale = d.re.abs().max(d.im.abs());
+                let alpha = (d / scale).inv() / scale;
+                Some((y, (y - x0) / y.re, alpha))
             }
         }
     };
