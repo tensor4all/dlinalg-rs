@@ -7,10 +7,11 @@ publish.workspace = true
 license = "BSD-3-Clause"
 
 [features]
-mpi = ["dep:rsmpi-rt", "dep:dlinalg-flow"]
+mpi = ["dep:rsmpi-rt", "dep:dlinalg-flow", "dep:threadteam", "colmat/linalg", "colmat/std"]
 
 [dependencies]
 colmat = { version = "0.37", default-features = false }
+threadteam = { version = "0.7.4", optional = true }
 rsmpi-rt = { version = "0.9", optional = true, default-features = false, features = ["mpi-sys-backend", "complex"] }
 dlinalg-flow = { path = "../dlinalg-flow", optional = true }
 
@@ -20,6 +21,11 @@ threadteam = "0.7.4"
 
 [[test]]
 name = "mpi_smoke"
+harness = false
+required-features = ["mpi"]
+
+[[test]]
+name = "mpi_cholesky"
 harness = false
 required-features = ["mpi"]
 
