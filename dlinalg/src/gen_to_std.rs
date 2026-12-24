@@ -309,8 +309,22 @@ pub fn gen_to_std<T: Scalar + ComplexField + Send + Sync>(
                     if let Some(i) = rows.local_tile(g) {
                         let (a, l) = (&a_panel[i - below], &l_panel[i - row_k]);
                         let target = &a_tiles[at(i, j)];
-                        update2(f, priority, a, l_right, target, subtract_adjoint_product);
-                        update2(f, priority, l, a_right, target, subtract_adjoint_product);
+                        update2(
+                            f,
+                            Priority::Normal,
+                            a,
+                            l_right,
+                            target,
+                            subtract_adjoint_product,
+                        );
+                        update2(
+                            f,
+                            Priority::Normal,
+                            l,
+                            a_right,
+                            target,
+                            subtract_adjoint_product,
+                        );
                     }
                 }
             }
