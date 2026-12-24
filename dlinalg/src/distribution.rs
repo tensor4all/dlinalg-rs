@@ -48,6 +48,13 @@ impl Axis {
         }
     }
 
+    /// Size, rank count, own rank and offset of the first tile, for the
+    /// algorithms' compatibility checks.
+    #[cfg(feature = "mpi")]
+    pub(crate) fn layout(self) -> (usize, usize, usize, usize) {
+        (self.tile, self.ranks, self.rank, self.offset % self.tile)
+    }
+
     /// Number of visible global elements.
     pub fn len(self) -> usize {
         self.len
