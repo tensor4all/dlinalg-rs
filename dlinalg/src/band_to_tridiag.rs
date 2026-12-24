@@ -23,6 +23,8 @@
 
 mod kernels;
 #[cfg(test)]
+mod tests;
+#[cfg(test)]
 mod timing;
 
 use std::collections::HashMap;
@@ -81,60 +83,39 @@ macro_rules! tridiag_scalar {
             fn larfg(x: &mut [Self]) -> Self {
                 let parts: fn($t) -> ($f, $f) = $parts;
                 let join: fn($f, $f) -> $t = $join;
-                let norm = |tail: &[$t]| -> $f {
-                    let scale = tail.iter().fold(0.0 as $f, |m, &x| {
-                        let (re, im) = parts(x);
-                        m.max(re.abs()).max(im.abs())
-                    });
-                    if scale == 0.0 {
-                        return 0.0;
-                    }
-                    let squares = tail.iter().fold(0.0 as $f, |s, &x| {
-                        let (re, im) = parts(x);
-                        let (re, im) = (re / scale, im / scale);
-                        s + re * re + im * im
-                    });
-                    scale * squares.sqrt()
-                };
                 let (head, tail) = x.split_first_mut().expect("nonempty reflector");
-                let (mut re, mut im) = parts(*head);
-                let mut xnorm = norm(tail);
-                if xnorm == 0.0 && im == 0.0 {
+                let (re, im) = parts(*head);
+                let tail_scale = tail.iter().fold(0.0 as $f, |m, &x| {
+                    let (a, b) = parts(x);
+                    m.max(a.abs()).max(b.abs())
+                });
+                if tail_scale == 0.0 && im == 0.0 {
                     return join(0.0, 0.0);
                 }
-                let beta_of = |re: $f, im: $f, xnorm: $f| -re.hypot(im).hypot(xnorm).copysign(re);
-                let mut beta = beta_of(re, im, xnorm);
-                // LAPACK's safmin: smaller values lose accuracy.
-                let safmin = <$f>::MIN_POSITIVE / (<$f>::EPSILON / 2.0);
-                let rsafmn = 1.0 / safmin;
-                let mut scaled = 0;
-                if beta.abs() < safmin {
-                    while beta.abs() < safmin && scaled < 20 {
-                        scaled += 1;
-                        for x in tail.iter_mut() {
-                            let (a, b) = parts(*x);
-                            *x = join(a * rsafmn, b * rsafmn);
-                        }
-                        beta *= rsafmn;
-                        re *= rsafmn;
-                        im *= rsafmn;
-                    }
-                    xnorm = norm(tail);
-                    beta = beta_of(re, im, xnorm);
+                // Work in scaled coordinates so at least one component has
+                // magnitude 1 and |sbeta| >= 1, preventing overflow in
+                // beta - re / re - beta near MAX as well as reciprocal overflow
+                // for tiny inputs; only beta is rescaled back.
+                let scale = tail_scale.max(re.abs()).max(im.abs());
+                let (sre, sim) = (re / scale, im / scale);
+                let mut squares = sre * sre + sim * sim;
+                for x in tail.iter_mut() {
+                    let (a, b) = parts(*x);
+                    let (sa, sb) = (a / scale, b / scale);
+                    squares += sa * sa + sb * sb;
+                    *x = join(sa, sb);
                 }
-                let tau = join((beta - re) / beta, -im / beta);
+                let sbeta = -squares.sqrt().copysign(sre);
+                let tau = join((sbeta - sre) / sbeta, -sim / sbeta);
                 // 1 / (alpha - beta) by Smith's method; the real part dominates.
-                let real = re - beta;
-                let ratio = im / real;
-                let denominator = real + im * ratio;
+                let real = sre - sbeta;
+                let ratio = sim / real;
+                let denominator = real + sim * ratio;
                 let inverse = join(1.0 / denominator, -ratio / denominator);
                 for x in tail.iter_mut() {
                     *x *= inverse;
                 }
-                for _ in 0..scaled {
-                    beta *= safmin;
-                }
-                *head = join(beta, 0.0);
+                *head = join(sbeta * scale, 0.0);
                 tau
             }
         }

@@ -15,6 +15,7 @@ use threadteam::{Exec, Pool};
 
 trait Element: TridiagScalar + std::fmt::Debug {
     const EPS: f64;
+    const MAX: f64;
     /// The imaginary part is dropped by real types.
     fn new(re: f64, im: f64) -> Self;
     fn wide(self) -> Complex64;
@@ -25,6 +26,7 @@ macro_rules! element {
     ($t:ty, $r:ty, $new:expr, $wide:expr) => {
         impl Element for $t {
             const EPS: f64 = <$r>::EPSILON as f64;
+            const MAX: f64 = <$r>::MAX as f64;
             fn new(re: f64, im: f64) -> Self {
                 let new: fn($r, $r) -> $t = $new;
                 new(re as $r, im as $r)
@@ -496,6 +498,56 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
     assert!((squares.sqrt() - norm(&full)).abs() <= bound);
 }
 
+/// Fixed near-`MAX` regression check for `TridiagScalar::larfg`, where
+/// `beta` is representable while unscaled `beta - re` and `re - beta` overflow.
+fn check_larfg_near_limit<T: Element>() {
+    let cases: [Vec<T>; 2] = [
+        vec![
+            T::new(0.75 * T::MAX, 0.125 * T::MAX),
+            T::new(0.125 * T::MAX, -0.125 * T::MAX),
+        ],
+        vec![
+            T::new(-0.75 * T::MAX, 0.25 * T::MAX),
+            T::new(0.2 * T::MAX, -0.15 * T::MAX),
+        ],
+    ];
+    for orig in cases {
+        let mut x = orig.clone();
+        let tau = T::larfg(&mut x);
+        let tau_w = tau.wide();
+        let beta_w = x[0].wide();
+        let tail_w = x[1].wide();
+        assert!(
+            tau_w.re.is_finite() && tau_w.im.is_finite() && (tau_w.re != 0.0 || tau_w.im != 0.0)
+        );
+        assert!(beta_w.re.is_finite() && beta_w.im == 0.0);
+        assert!(
+            tail_w.re.is_finite()
+                && tail_w.im.is_finite()
+                && (tail_w.re != 0.0 || tail_w.im != 0.0)
+        );
+
+        let scale = f64::from_bits(T::MAX.to_bits() & (0x7ff_u64 << 52));
+        let orig_s: Vec<Complex64> = orig
+            .iter()
+            .map(|&z| {
+                let w = z.wide();
+                Complex64::new(w.re / scale, w.im / scale)
+            })
+            .collect();
+        let beta_s = Complex64::new(beta_w.re / scale, 0.0);
+        let v = [Complex64::new(1.0, 0.0), tail_w];
+        let vhx = v[0].conj() * orig_s[0] + v[1].conj() * orig_s[1];
+        let factor = tau_w.conj() * vhx;
+        let x_norm = norm(&orig_s);
+        let tol = 16.0 * T::EPS;
+        assert!(((orig_s[0] - factor * v[0]) - beta_s).norm() <= tol * x_norm);
+        assert!((orig_s[1] - factor * v[1]).norm() <= tol * x_norm);
+        let v_norm_sq = v[0].norm_sqr() + v[1].norm_sqr();
+        assert!((2.0 * tau_w.re - tau_w.norm_sqr() * v_norm_sq).abs() <= tol);
+    }
+}
+
 fn main() {
     let (universe, _) =
         mpi::initialize_with_threading(Threading::Funneled).expect("initialize MPI");
@@ -512,6 +564,10 @@ fn main() {
         .acquire_timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap();
+    check_larfg_near_limit::<f32>();
+    check_larfg_near_limit::<f64>();
+    check_larfg_near_limit::<Complex32>();
+    check_larfg_near_limit::<Complex64>();
     check::<f32>(&world, &grid, &pool, true);
     check::<f64>(&world, &grid, &pool, true);
     check::<Complex32>(&world, &grid, &pool, false);
