@@ -4,9 +4,9 @@
 
 use dlinalg::{
     Axis, BulgeBlocks, Distribution, MatrixMut, TridiagScalar, Tridiagonal, band_to_tridiagonal,
-    band_to_tridiagonal_with_pipelines, mpi::Grid, reduction_to_band,
+    mpi::Grid, reduction_to_band,
 };
-use dlinalg_flow::{Fatal, Options};
+use dlinalg_flow::Options;
 use mpi::{
     collective::SystemOperation, environment::Threading, topology::SimpleCommunicator, traits::*,
 };
@@ -690,53 +690,6 @@ fn check_pipeline_setup_error(world: &SimpleCommunicator, grid: &Grid<'_>, pool:
         .prepare_full_pipelines(if rank == 0 { 0 } else { 2 })
         .err()
         .expect("asymmetric zero full-pipeline count must fail on all ranks");
-    assert!(!err.to_string().is_empty());
-
-    let err = band_to_tridiagonal_with_pipelines(
-        &mut exec,
-        Options::default(),
-        grid,
-        &matrix,
-        test_case.band,
-        blocks,
-        |grid, f| grid.pipelines(f, if rank == 0 { 0 } else { 2 }),
-    )
-    .expect_err("asymmetric zero pipeline count must fail on all ranks");
-    assert!(!err.to_string().is_empty());
-
-    // 2. Rank-local setup failure after duplicating pipelines: simulates an
-    //    error on rank 0 while peers succeed. Coordination must prevent peers
-    //    from entering the band_to_tridiagonal collectives.
-    let err = band_to_tridiagonal_with_pipelines(
-        &mut exec,
-        Options::default(),
-        grid,
-        &matrix,
-        test_case.band,
-        blocks,
-        |grid, f| {
-            let pipelines = grid.pipelines(f, 2)?;
-            if rank == 0 {
-                Err(Fatal::new("simulated rank-0 pipeline setup failure"))
-            } else {
-                Ok(pipelines)
-            }
-        },
-    )
-    .expect_err("rank-local pipeline setup failure must fail on all ranks");
-    assert!(!err.to_string().is_empty());
-
-    // 3. Too few full-grid pipelines on all ranks (1 < 2).
-    let err = band_to_tridiagonal_with_pipelines(
-        &mut exec,
-        Options::default(),
-        grid,
-        &matrix,
-        test_case.band,
-        blocks,
-        |grid, f| grid.pipelines(f, 1),
-    )
-    .expect_err("single pipeline must fail on all ranks");
     assert!(!err.to_string().is_empty());
 
     // Confirm no peer is stuck and subsequent collectives succeed cleanly.

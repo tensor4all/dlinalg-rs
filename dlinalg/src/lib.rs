@@ -25,10 +25,7 @@ pub use triangular::solve_lower_adjoint;
 #[cfg(feature = "mpi")]
 mod band_to_tridiag;
 #[cfg(feature = "mpi")]
-pub use band_to_tridiag::{
-    BulgeBlocks, Real, TridiagScalar, Tridiagonal, band_to_tridiagonal,
-    band_to_tridiagonal_with_pipelines,
-};
+pub use band_to_tridiag::{BulgeBlocks, Real, TridiagScalar, Tridiagonal, band_to_tridiagonal};
 
 #[cfg(feature = "mpi")]
 mod tile_tasks;

@@ -34,7 +34,7 @@ use threadteam::Exec;
 
 use crate::{
     BandScalar, Distribution, Matrix, MatrixMut,
-    mpi::{Communicator, Grid, Pipelines, Scalar},
+    mpi::{Communicator, Grid, Scalar},
 };
 
 use kernels::{Reflector, Work, step};
@@ -594,8 +594,8 @@ pub fn band_to_tridiagonal<T: TridiagScalar>(
     blocks: BulgeBlocks,
 ) -> Result<Tridiagonal<T>, Fatal> {
     let (layout, me, dist, col_ranks, n) = validate_inputs(grid, matrix, band, blocks);
-    let tags = grid.coordinate_result(TagCounter::new(grid.tag_upper_bound()))?;
-    let comms = grid.prepare_full_pipelines(2)?;
+    let (tags, comms) =
+        grid.prepare_full_pipelines_after(TagCounter::new(grid.tag_upper_bound()), 2)?;
     let options = grid.flow_options(options);
 
     // d in the first half, e in the second.
@@ -621,93 +621,6 @@ pub fn band_to_tridiagonal<T: TridiagScalar>(
             );
         })
     };
-
-    Ok(assemble_output(
-        dist,
-        layout,
-        me,
-        col_ranks,
-        n,
-        tridiagonal,
-        incoming,
-        stats,
-    ))
-}
-
-/// Like [`band_to_tridiagonal`], using `setup_pipelines` to construct the MPI
-/// pipelines.
-///
-/// Setup failures are coordinated across `grid` via [`Grid::coordinate_result`]
-/// before any communication or compute tasks are submitted, so if any rank
-/// fails setup, every rank returns `Err` without entering subsequent
-/// collectives alone.
-///
-/// # Errors
-/// Returns an error if `setup_pipelines` fails, returns fewer than two
-/// full-grid pipelines, `MPI_TAG_UB` is too small for the tag safety margin, or
-/// a peer rank fails setup.
-///
-/// # Panics
-/// Panics under the same matrix and block preconditions as
-/// [`band_to_tridiagonal`].
-pub fn band_to_tridiagonal_with_pipelines<'mpi, T: TridiagScalar>(
-    exec: &mut Exec<'_>,
-    options: Options,
-    grid: &Grid<'mpi>,
-    matrix: &MatrixMut<'_, T>,
-    band: usize,
-    blocks: BulgeBlocks,
-    setup_pipelines: impl for<'a, 'env> FnOnce(
-        &'env Grid<'mpi>,
-        &mut Flow<'a, 'env>,
-    ) -> Result<Pipelines<'mpi>, Fatal>,
-) -> Result<Tridiagonal<T>, Fatal> {
-    let (layout, me, dist, col_ranks, n) = validate_inputs(grid, matrix, band, blocks);
-    let options = grid.flow_options(options);
-
-    // d in the first half, e in the second.
-    let mut tridiagonal = vec![T::Float::NEG_ZERO; 2 * n];
-    let mut incoming: Vec<Vec<T>> = vec![Vec::new(); layout.ranks];
-    let mut setup_error: Option<Fatal> = None;
-    let stats = {
-        let local = matrix.local();
-        let tridiagonal = &mut tridiagonal;
-        let incoming = &mut incoming;
-        let setup_error = &mut setup_error;
-        run(exec, options, move |f| {
-            let local_setup = setup_pipelines(grid, f).and_then(|pipelines| {
-                if pipelines.full.len() < 2 {
-                    return Err(Fatal::new(
-                        "band_to_tridiagonal requires at least two full-grid MPI pipelines",
-                    ));
-                }
-                let tags = TagCounter::new(grid.tag_upper_bound())?;
-                Ok((pipelines, tags))
-            });
-            let (pipelines, tags) = match grid.coordinate_result(local_setup) {
-                Ok(ready) => ready,
-                Err(error) => {
-                    *setup_error = Some(error);
-                    return;
-                }
-            };
-            submit(
-                f,
-                &pipelines.full[0],
-                &pipelines.full[1],
-                tags,
-                layout,
-                me,
-                dist,
-                local,
-                tridiagonal,
-                incoming,
-            );
-        })
-    };
-    if let Some(error) = setup_error {
-        return Err(error);
-    }
 
     Ok(assemble_output(
         dist,

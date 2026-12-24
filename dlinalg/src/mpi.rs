@@ -24,6 +24,11 @@ fn check(code: i32, call: &str) -> Result<(), Fatal> {
     }
 }
 
+fn comm_dup(base: ffi::MPI_Comm, out: &mut ffi::MPI_Comm) -> i32 {
+    // SAFETY: called with a live communicator, collectively by its members.
+    unsafe { ffi::MPI_Comm_dup(base, out) }
+}
+
 fn on_fatal(message: &str) -> ! {
     eprintln!("dlinalg: {message}");
     if mpi::environment::is_initialized()
@@ -171,26 +176,50 @@ impl<'mpi> Grid<'mpi> {
     }
 
     fn duplicate_with_errors_return(
+        &self,
         base: &SimpleCommunicator,
         count: usize,
-        first_error: &mut Option<Fatal>,
-    ) -> Vec<SimpleCommunicator> {
-        (0..count)
-            .map(|_| {
-                let comm = base.duplicate();
-                // SAFETY: valid duplicate; set its local error policy before use.
-                if let Err(err) = check(
-                    unsafe {
-                        ffi::MPI_Comm_set_errhandler(comm.as_raw(), ffi::RSMPI_ERRORS_RETURN_fn())
-                    },
-                    "MPI_Comm_set_errhandler",
-                ) && first_error.is_none()
-                {
-                    *first_error = Some(err);
-                }
-                comm
-            })
-            .collect()
+        mut duplicate: impl FnMut(ffi::MPI_Comm, &mut ffi::MPI_Comm) -> i32,
+    ) -> Result<Vec<SimpleCommunicator>, Fatal> {
+        let base = base.as_raw();
+        let mut saved = std::mem::MaybeUninit::uninit();
+        // SAFETY: base is live, and MPI initializes saved on success.
+        let saved_status = unsafe { ffi::MPI_Comm_get_errhandler(base, saved.as_mut_ptr()) };
+        let mut saved =
+            (saved_status == ffi::MPI_SUCCESS as i32).then(|| unsafe { saved.assume_init() });
+        let result: Result<Vec<_>, Fatal> = (|| {
+            self.coordinate_result(check(saved_status, "MPI_Comm_get_errhandler"))?;
+            // MPI_Comm_dup uses the input communicator's handler and inherits it.
+            // SAFETY: the base and predefined handler are live.
+            let status =
+                unsafe { ffi::MPI_Comm_set_errhandler(base, ffi::RSMPI_ERRORS_RETURN_fn()) };
+            self.coordinate_result(check(status, "MPI_Comm_set_errhandler"))?;
+            (0..count)
+                .map(|_| {
+                    // SAFETY: MPI is initialized; COMM_NULL is the output sentinel.
+                    let mut raw = unsafe { ffi::RSMPI_COMM_NULL };
+                    let status = duplicate(base, &mut raw);
+                    // Never adopt (and collectively free) a partial duplicate if
+                    // any peer may not have received a valid handle.
+                    self.coordinate_result(check(status, "MPI_Comm_dup"))?;
+                    // SAFETY: successful dup produces a new owned intracommunicator.
+                    Ok(unsafe { SimpleCommunicator::from_raw(raw) })
+                })
+                .collect()
+        })();
+        let restored = if let Some(ref mut saved) = saved {
+            // SAFETY: the successful get owns one reference which must be freed.
+            let status = unsafe { ffi::MPI_Comm_set_errhandler(base, *saved) };
+            let freed = unsafe { ffi::MPI_Errhandler_free(saved) };
+            check(status, "MPI_Comm_set_errhandler (restore)")
+                .and(check(freed, "MPI_Errhandler_free"))
+        } else {
+            Ok(())
+        };
+        let restored = self.coordinate_result(restored);
+        let comms = result?;
+        restored?;
+        Ok(comms)
     }
 
     fn coordinate_pipeline_count(&self, count: usize) -> Result<(), Fatal> {
@@ -224,26 +253,30 @@ impl<'mpi> Grid<'mpi> {
         Ok(())
     }
 
+    pub(crate) fn prepare_full_pipelines_after<T>(
+        &self,
+        local: Result<T, Fatal>,
+        count: usize,
+    ) -> Result<(T, Vec<Communicator<'mpi>>), Fatal> {
+        let prepared = self.coordinate_result(local)?;
+        Ok((prepared, self.prepare_full_pipelines(count)?))
+    }
+
     /// Collectively create `count` independent full-grid communicators before
     /// entering `Flow`.
     ///
     /// Unlike [`pipelines`](Self::pipelines), this skips row and column
     /// communicator duplicates when an algorithm only communicates on the full
     /// grid. Failures are coordinated across all ranks of the grid so that if
-    /// any rank fails validation or error-handler setup, every rank returns
-    /// `Err` without entering subsequent collectives alone.
+    /// any rank fails validation, duplication, or error-handler setup, every
+    /// rank returns `Err` without entering subsequent collectives alone.
     ///
     /// # Errors
-    /// Returns an error for a zero or mismatched count, an MPI error-handler
-    /// setup failure, or a setup failure on a peer rank.
+    /// Returns an error for a zero or mismatched count, an MPI duplication or
+    /// error-handler failure, or a setup failure on a peer rank.
     pub fn prepare_full_pipelines(&self, count: usize) -> Result<Vec<Communicator<'mpi>>, Fatal> {
         self.coordinate_pipeline_count(count)?;
-        let mut first_error: Option<Fatal> = None;
-        let comms = Self::duplicate_with_errors_return(&self.world, count, &mut first_error);
-        self.coordinate_result(match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        })?;
+        let comms = self.duplicate_with_errors_return(&self.world, count, comm_dup)?;
         Ok(comms
             .into_iter()
             .map(|comm| Communicator {
@@ -259,12 +292,12 @@ impl<'mpi> Grid<'mpi> {
     /// Call during outer submission, before submitting work on any chain.
     ///
     /// Failures are coordinated across all ranks of the grid so that if any
-    /// rank fails validation or error-handler setup, every rank returns `Err`
-    /// without entering subsequent collectives alone.
+    /// rank fails validation, duplication, or error-handler setup, every rank
+    /// returns `Err` without entering subsequent collectives alone.
     ///
     /// # Errors
-    /// Returns an error for a zero or mismatched count, an MPI error-handler
-    /// setup failure, or a setup failure on a peer rank.
+    /// Returns an error for a zero or mismatched count, an MPI duplication or
+    /// error-handler failure, or a setup failure on a peer rank.
     pub fn pipelines<'env>(
         &self,
         flow: &mut Flow<'_, 'env>,
@@ -275,15 +308,9 @@ impl<'mpi> Grid<'mpi> {
     {
         self.coordinate_pipeline_count(count)?;
 
-        let mut first_error: Option<Fatal> = None;
-        let row_comms = Self::duplicate_with_errors_return(&self.row, count, &mut first_error);
-        let col_comms = Self::duplicate_with_errors_return(&self.col, count, &mut first_error);
-        let full_comms = Self::duplicate_with_errors_return(&self.world, count, &mut first_error);
-
-        self.coordinate_result(match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        })?;
+        let row_comms = self.duplicate_with_errors_return(&self.row, count, comm_dup)?;
+        let col_comms = self.duplicate_with_errors_return(&self.col, count, comm_dup)?;
+        let full_comms = self.duplicate_with_errors_return(&self.world, count, comm_dup)?;
 
         let mut wrap = |comms: Vec<SimpleCommunicator>| -> Vec<Chain<Communicator<'mpi>>> {
             comms
@@ -303,6 +330,100 @@ impl<'mpi> Grid<'mpi> {
             col: wrap(col_comms),
             full: wrap(full_comms),
         })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pipeline_setup_failures_are_coordinated() {
+    let (universe, _) = mpi::initialize_with_threading(Threading::Funneled).unwrap();
+    let world = universe.world();
+    let grid = Grid::new(&universe, 1, world.size()).unwrap();
+    let root = world.rank() == 0;
+    let peer_error = "collective setup failed on a peer rank";
+
+    // Each column is a singleton, so it can inject failure independently.
+    let base = grid.col.as_raw();
+    // SAFETY: the grid owns a live communicator.
+    let original = unsafe { test_errhandler(base) };
+    let mut successful_duplicate = None;
+    let mut calls = 0;
+    let result = grid.duplicate_with_errors_return(&grid.col, 2, |base, out| {
+        // SAFETY: called inside the duplicate step with a live communicator.
+        assert_eq!(
+            unsafe { test_errhandler(base) },
+            ffi::RSMPI_ERRORS_RETURN_fn()
+        );
+        calls += 1;
+        if root {
+            ffi::MPI_ERR_OTHER as i32
+        } else {
+            let status = comm_dup(base, out);
+            if status == ffi::MPI_SUCCESS as i32 {
+                successful_duplicate = Some(*out);
+            }
+            status
+        }
+    });
+    let error = result
+        .err()
+        .expect("every rank must see the duplication failure");
+    assert!(
+        error
+            .to_string()
+            .contains(if root { "MPI_Comm_dup" } else { peer_error })
+    );
+    assert_eq!(calls, 1, "no rank may enter the next duplicate");
+    // SAFETY: the grid still owns the same live communicator.
+    assert_eq!(unsafe { test_errhandler(base) }, original);
+    if let Some(raw) = successful_duplicate {
+        // SAFETY: this test knows the duplicate is a complete singleton.
+        unsafe {
+            assert_eq!(test_errhandler(raw), ffi::RSMPI_ERRORS_RETURN_fn());
+            drop(SimpleCommunicator::from_raw(raw));
+        }
+    }
+
+    let local = if root {
+        Err(Fatal::new("injected local preparation failure"))
+    } else {
+        Ok(())
+    };
+    let error = grid
+        .prepare_full_pipelines_after(local, 2)
+        .err()
+        .expect("every rank must see the preparation failure");
+    assert!(error.to_string().contains(if root {
+        "injected local preparation failure"
+    } else {
+        peer_error
+    }));
+    assert_eq!(grid.prepare_full_pipelines(2).unwrap().len(), 2);
+    let pool = threadteam::Pool::builder().threads(1).build().unwrap();
+    let mut exec = threadteam::Exec::new(&pool, 1).unwrap();
+    dlinalg_flow::run(&mut exec, Options::default(), |flow| {
+        assert!(grid.pipelines(flow, if root { 0 } else { 2 }).is_err());
+    });
+}
+
+#[cfg(test)]
+unsafe fn test_errhandler(comm: ffi::MPI_Comm) -> ffi::MPI_Errhandler {
+    let mut handler = std::mem::MaybeUninit::uninit();
+    // SAFETY: caller provides a live communicator; get grants a reference.
+    unsafe {
+        check(
+            ffi::MPI_Comm_get_errhandler(comm, handler.as_mut_ptr()),
+            "MPI_Comm_get_errhandler",
+        )
+        .unwrap();
+        let handler = handler.assume_init();
+        let mut reference = handler;
+        check(
+            ffi::MPI_Errhandler_free(&mut reference),
+            "MPI_Errhandler_free",
+        )
+        .unwrap();
+        handler
     }
 }
 
