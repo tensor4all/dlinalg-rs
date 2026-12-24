@@ -9,7 +9,7 @@ use mpi::{collective::SystemOperation, environment::Threading, traits::*};
 use num_complex::{Complex32, Complex64};
 use threadteam::{Exec, Pool};
 
-fn kernels<'env, T>(f: &mut Flow<'_, 'env>, grid: &Grid<'env>, value: T, sum: T)
+fn kernels<'env, T>(f: &mut Flow<'_, 'env>, grid: &Grid<'env>, scalar: impl Fn(i32) -> T)
 where
     T: Scalar + Send + Sync + PartialEq + std::fmt::Debug + 'env,
 {
@@ -18,15 +18,27 @@ where
     let (nr, nc) = grid.shape();
     let rank = r * nc + c;
     let size = nr * nc;
-    for chain in [&p.row[0], &p.col[1], &p.full[0]] {
+    for (chain, local_rank, root) in [
+        (&p.row[0], c, nc - 1),
+        (&p.col[1], r, nr - 1),
+        (&p.full[0], rank, size - 1),
+    ] {
+        let value = scalar(2);
+        let input = if local_rank == root {
+            value
+        } else {
+            scalar(-1)
+        };
         f.comm(
             chain,
             Use::Exclusive,
             &[],
-            move |comm, _| comm.broadcast(0, vec![value]),
+            move |comm, _| comm.broadcast(root, vec![input]),
             move |req, _| assert_eq!(req.into_buffer(), [value]),
         );
     }
+    let value = scalar(rank + 1);
+    let sum = scalar(size * (size + 1) / 2);
     f.comm(
         &p.full[0],
         Use::Exclusive,
@@ -48,15 +60,18 @@ where
     let next = (rank + 1) % size;
     let prev = (rank + size - 1) % size;
     for tag in [1, 0] {
+        let sentinel = scalar(-1);
+        let expected = scalar(prev * 2 + tag);
         f.comm(
             &p.full[1],
             Use::Shared,
             &[],
-            move |comm, _| comm.receive(prev, tag, vec![-1]),
-            move |req, _| assert_eq!(req.into_buffer(), [prev * 2 + tag]),
+            move |comm, _| comm.receive(prev, tag, vec![sentinel]),
+            move |req, _| assert_eq!(req.into_buffer(), [expected]),
         );
     }
     for tag in [0, 1] {
+        let payload = scalar(rank * 2 + tag);
         f.comm(
             &p.full[1],
             Use::Shared,
@@ -66,47 +81,63 @@ where
                 if let Some(invalid) = comm.tag_upper_bound().checked_add(1) {
                     assert!(comm.receive(prev, invalid, vec![0]).is_err());
                 }
-                comm.send(next, tag, vec![rank * 2 + tag])
+                comm.send(next, tag, vec![payload])
             },
             |_, _| {},
         );
     }
 }
 
-fn panels(grid: &Grid<'_>, exec: &mut Exec<'_>, options: Options, n: usize, axis: PanelAxis) {
+fn panels<T: Scalar + Send + Sync + PartialEq + std::fmt::Debug>(
+    grid: &Grid<'_>,
+    exec: &mut Exec<'_>,
+    options: Options,
+    n: usize,
+    axis: PanelAxis,
+    transposed: bool,
+    scalar: impl Fn(i32) -> T,
+) {
     let (nr, nc) = grid.shape();
     let (r, c) = grid.coords();
     let rows = Axis::new(n, 2, 2, nr as usize, r as usize, (nr - 1) as usize, 0);
     let cols = Axis::new(n, 2, 2, nc as usize, c as usize, (nc - 1) as usize, 0);
     let dist = Distribution { rows, cols };
+    let width = n.min(2);
     let (long, mirror, rank, root, rr, cc) = match axis {
-        PanelAxis::Column => (rows, cols, c, nc - 1, 0..n, 0..1),
-        PanelAxis::Row => (cols, rows, r, nr - 1, 0..1, 0..n),
+        PanelAxis::Column => (rows, cols, c, nc - 1, 0..n, 0..width),
+        PanelAxis::Row => (cols, rows, r, nr - 1, 0..width, 0..n),
     };
+    let expected = |global: usize, short: usize| scalar(11 + (global * width + short) as i32);
+    let sentinel = scalar(-1);
     let mut panel = Panel::new(dist, axis);
-    let mut view = panel.view_mut(rr, cc, -1.0_f64);
+    let mut view = panel.view_mut(rr, cc, sentinel);
     if rank == root {
         let mut local = view.local_mut();
         for j in 0..local.ncols() {
             for i in 0..local.nrows() {
-                local[(i, j)] = long.global_element(i + j).unwrap() as f64 + 11.0;
+                let (along, short) = if axis == PanelAxis::Column {
+                    (i, j)
+                } else {
+                    (j, i)
+                };
+                local[(i, j)] = expected(long.global_element(along).unwrap(), short);
             }
         }
     }
-    let mut targets: Vec<_> = (0..mirror.local_tiles())
+    let mut targets: Vec<_> = (0..if transposed { mirror.local_tiles() } else { 0 })
         .map(|k| {
             let g = mirror.global_tile(k).unwrap();
             let len = long.tile_range(g).unwrap().len();
             let (h, w) = if axis == PanelAxis::Column {
-                (len, 1)
+                (len, width)
             } else {
-                (1, len)
+                (width, len)
             };
             let d = Distribution {
                 rows: Axis::new(h, 2, 2, 1, 0, 0, 0),
                 cols: Axis::new(w, 2, 2, 1, 0, 0, 0),
             };
-            Matrix::new(d, -1.0_f64)
+            Matrix::new(d, sentinel)
         })
         .collect();
     run(exec, options, |f| {
@@ -126,20 +157,27 @@ fn panels(grid: &Grid<'_>, exec: &mut Exec<'_>, options: Options, n: usize, axis
                     .then(|| f.register(matrix.view_mut().into_tiles().pop().unwrap()))
             })
             .collect();
-        broadcast_panel(f, &p, 0, axis, root, rank, &tiles);
-        broadcast_panel_transposed(f, &p, 1, axis, root, rank, long, mirror, &tiles, &mirrored);
+        // Each path starts from a fresh panel, so Stage 2 cannot use values
+        // left by an earlier broadcast if Stage 1 is omitted or runs too late.
+        if transposed {
+            broadcast_panel_transposed(f, &p, 1, axis, root, rank, long, mirror, &tiles, &mirrored);
+        } else {
+            broadcast_panel(f, &p, 0, axis, root, rank, &tiles);
+        }
         let check =
-            |f: &mut Flow<'_, '_>, tile: &dlinalg_flow::Data<dlinalg::Tile<'_, f64>>, global| {
+            |f: &mut Flow<'_, '_>, tile: &dlinalg_flow::Data<dlinalg::Tile<'_, T>>, global| {
                 let guard = f.wait(tile);
                 let tile = guard.read().unwrap();
                 let elements = long.tile_range(global).unwrap();
                 for (k, g) in elements.enumerate() {
-                    let pos = if axis == PanelAxis::Column {
-                        (k, 0)
-                    } else {
-                        (0, k)
-                    };
-                    assert_eq!(tile[pos], g as f64 + 11.0);
+                    for short in 0..width {
+                        let pos = if axis == PanelAxis::Column {
+                            (k, short)
+                        } else {
+                            (short, k)
+                        };
+                        assert_eq!(tile[pos], expected(g, short));
+                    }
                 }
             };
         for (k, tile) in tiles.iter().enumerate() {
@@ -190,7 +228,10 @@ fn main() {
         );
         panic!("unfinished request drop returned");
     }
-    let n = (r * c) as f64;
+    let real32 = |x| x as f32;
+    let real64 = |x| x as f64;
+    let complex32 = |x| Complex32::new(x as f32, -0.5 * x as f32);
+    let complex64 = |x| Complex64::new(x as f64, 1.5 * x as f64);
     let pool = Pool::builder()
         .threads(2)
         .acquire_timeout(std::time::Duration::from_secs(2))
@@ -203,25 +244,20 @@ fn main() {
             ..Options::default()
         });
         let stats = run(&mut exec, options, |f| {
-            kernels(f, &grid, 2.0_f32, 2.0 * n as f32);
-            kernels(f, &grid, 3.0_f64, 3.0 * n);
-            kernels(
-                f,
-                &grid,
-                Complex32::new(2.0, -1.0),
-                Complex32::new(2.0 * n as f32, -n as f32),
-            );
-            kernels(
-                f,
-                &grid,
-                Complex64::new(2.0, 3.0),
-                Complex64::new(2.0 * n, 3.0 * n),
-            );
+            kernels(f, &grid, real32);
+            kernels(f, &grid, real64);
+            kernels(f, &grid, complex32);
+            kernels(f, &grid, complex64);
         });
         assert_eq!(stats.participants, if serial { 1 } else { 2 });
         for n in [1, 7] {
             for axis in [PanelAxis::Row, PanelAxis::Column] {
-                panels(&grid, &mut exec, options, n, axis);
+                for transposed in [false, true] {
+                    panels(&grid, &mut exec, options, n, axis, transposed, real32);
+                    panels(&grid, &mut exec, options, n, axis, transposed, real64);
+                    panels(&grid, &mut exec, options, n, axis, transposed, complex32);
+                    panels(&grid, &mut exec, options, n, axis, transposed, complex64);
+                }
             }
         }
     }
