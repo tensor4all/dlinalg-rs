@@ -264,7 +264,7 @@ pub fn cholesky<T: CholeskyScalar>(
                 .iter_mut()
                 .map(|b| b.as_mut().map(|b| b.register(f)))
                 .collect();
-            let info = f.register(i32::MAX);
+            let info = f.register(NO_FAILED_PIVOT);
 
             for k in 0..nt {
                 let kr = rows.tile_owner(k).expect("tile owner");
@@ -341,10 +341,7 @@ pub fn cholesky<T: CholeskyScalar>(
                     move |request, ctx| *ctx.write(&info) = request.into_buffer()[0]
                 },
             );
-            let info = *f.wait(&info);
-            if info != i32::MAX {
-                result.store(info as usize, SeqCst);
-            }
+            result.store(pivot_info(*f.wait(&info)), SeqCst);
         })
     };
     CholeskyReport {
@@ -352,6 +349,17 @@ pub fn cholesky<T: CholeskyScalar>(
         overlapped_steps: trace.overlapped.iter().filter(|o| o.load(SeqCst)).count(),
         concurrent_steps: trace.concurrent.iter().filter(|c| c.load(SeqCst)).count(),
         stats,
+    }
+}
+
+// Keep the reduction identity outside the range of valid 1-based pivots.
+const NO_FAILED_PIVOT: i64 = i64::MAX;
+
+fn pivot_info(reduced: i64) -> usize {
+    if reduced == NO_FAILED_PIVOT {
+        0
+    } else {
+        reduced as usize
     }
 }
 
@@ -477,7 +485,7 @@ fn potrf<'env, T: CholeskyScalar>(
     k: usize,
     start: usize,
     tile: &Data<Tile<'env, T>>,
-    info: &Data<i32>,
+    info: &Data<i64>,
 ) {
     let (output, status) = (tile.clone(), info.clone());
     f.task(Priority::High, &[tile.write(), info.write()], move |ctx| {
@@ -501,7 +509,7 @@ fn potrf<'env, T: CholeskyScalar>(
         if let Err(LltError::NonPositivePivot { index }) = factored {
             // The order fits, as checked on entry.
             let mut status = ctx.write(&status);
-            *status = (*status).min((start + index + 1) as i32);
+            *status = (*status).min((start + index + 1) as i64);
         }
     });
 }
@@ -600,4 +608,17 @@ fn gemm<'env, T: CholeskyScalar>(
             trace.updates[k].fetch_sub(1, SeqCst);
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NO_FAILED_PIVOT, pivot_info};
+
+    #[test]
+    fn reports_last_pivot_at_maximum_order() {
+        let order = i64::from(i32::MAX);
+        let reduced = [NO_FAILED_PIVOT, order].into_iter().min().unwrap();
+        assert_eq!(pivot_info(reduced), order as usize);
+        assert_eq!(pivot_info(NO_FAILED_PIVOT), 0);
+    }
 }
