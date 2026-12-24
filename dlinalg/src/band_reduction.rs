@@ -239,7 +239,7 @@ pub fn reduction_to_band<T: BandScalar>(
     let panels = reflectors.div_ceil(band);
     let mut taus: Vec<Vec<T>> = vec![Vec::new(); panels];
     // Half of the workers, so that a panel does not wait for all earlier tasks.
-    let width = (exec.budget().get().saturating_sub(1) / 2).max(1);
+    let width = exec.budget().get().saturating_sub(1).div_ceil(2).max(1);
     let options = grid.flow_options(options);
     let local_rows = rows.local_tiles();
     let stats = {
@@ -520,25 +520,21 @@ fn copy_reflectors<'env, T: BandScalar>(
     head: bool,
 ) {
     let (tile, output) = (window.tile.clone(), v.clone());
-    f.task(
-        Priority::High,
-        &[tile.read(), v.write()],
-        move |ctx| {
-            let mut out = ctx.write(&output);
-            out.reserve(window.rows * k);
-            window.read(&ctx.read(&window.tile), |a| {
-                for j in 0..k {
-                    for i in 0..a.nrows() {
-                        out.push(match (head, i.cmp(&j)) {
-                            (true, std::cmp::Ordering::Less) => T::ZERO,
-                            (true, std::cmp::Ordering::Equal) => T::ONE,
-                            _ => a[(i, j)],
-                        });
-                    }
+    f.task(Priority::High, &[tile.read(), v.write()], move |ctx| {
+        let mut out = ctx.write(&output);
+        out.reserve(window.rows * k);
+        window.read(&ctx.read(&window.tile), |a| {
+            for j in 0..k {
+                for i in 0..a.nrows() {
+                    out.push(match (head, i.cmp(&j)) {
+                        (true, std::cmp::Ordering::Less) => T::ZERO,
+                        (true, std::cmp::Ordering::Equal) => T::ONE,
+                        _ => a[(i, j)],
+                    });
                 }
-            });
-        },
-    );
+            }
+        });
+    });
 }
 
 /// Broadcast `data` of `len` elements from `root`; other ranks receive into it.
@@ -825,7 +821,8 @@ impl<'env> Step<'_, 'env> {
                 } else {
                     (&vt[j], &xt[j])
                 };
-                let (x_in, v_in, vt_in, xt_in) = (x[i].clone(), v[i].clone(), vt.clone(), xt.clone());
+                let (x_in, v_in, vt_in, xt_in) =
+                    (x[i].clone(), v[i].clone(), vt.clone(), xt.clone());
                 let accesses = [
                     x[i].read(),
                     v[i].read(),
@@ -858,7 +855,14 @@ impl<'env> Step<'_, 'env> {
                             let vt = MatRef::from_column_major_slice(&vt, n, k);
                             let xt = MatRef::from_column_major_slice(&xt, n, k);
                             let mut a = a.as_mut();
-                            matmul(a.as_mut(), Accum::Add, x, vt.adjoint(), T::MINUS_ONE, Par::Seq);
+                            matmul(
+                                a.as_mut(),
+                                Accum::Add,
+                                x,
+                                vt.adjoint(),
+                                T::MINUS_ONE,
+                                Par::Seq,
+                            );
                             matmul(a, Accum::Add, v, xt.adjoint(), T::MINUS_ONE, Par::Seq);
                         }
                     });
