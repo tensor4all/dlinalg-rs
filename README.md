@@ -1,5 +1,5 @@
 # dlinalg-rs
-Distributed dense linear algebra in Rust. This project is building tiled Cholesky and Hermitian eigensolvers over MPI and threadteam. The task executor, the distributed matrix primitives, the triangular solve with `L^H` and the reduction of a generalized eigenproblem to standard form are implemented; the other solvers are planned.
+Distributed dense linear algebra in Rust. This project is building tiled Cholesky and Hermitian eigensolvers over MPI and threadteam. The task executor, the distributed matrix primitives, the triangular solve with `L^H`, the reduction of a generalized eigenproblem to standard form and the reduction to band form are implemented; the other solvers are planned.
 
 ## Origin
 
@@ -14,4 +14,4 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='timeout 60s mpiexec -n 6' \
   cargo test --locked -p dlinalg --features mpi --test mpi_smoke --profile ci
 ```
 
-With Open MPI, add `--oversubscribe` after `mpiexec` if fewer than six slots are available. The test of the triangular solve and the reduction runs the same way with `--test mpi_gen_to_std`, on 1, 4 or 6 ranks.
+With Open MPI, add `--oversubscribe` after `mpiexec` if fewer than six slots are available. The test of the triangular solve and the reduction to standard form runs the same way with `--test mpi_gen_to_std`, and the reduction to band test with `--test mpi_band_reduction`, each on 1, 4 or 6 ranks.
