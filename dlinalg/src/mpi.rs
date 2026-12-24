@@ -175,27 +175,31 @@ impl<'mpi> Grid<'mpi> {
         options
     }
 
-    fn duplicate_with_errors_return(
+    fn duplicate_with_errors_return<const N: usize>(
         &self,
-        base: &SimpleCommunicator,
+        bases: [&SimpleCommunicator; N],
         count: usize,
         mut duplicate: impl FnMut(ffi::MPI_Comm, &mut ffi::MPI_Comm) -> i32,
-    ) -> Result<Vec<SimpleCommunicator>, Fatal> {
-        let base = base.as_raw();
-        let mut saved = std::mem::MaybeUninit::uninit();
-        // SAFETY: base is live, and MPI initializes saved on success.
-        let saved_status = unsafe { ffi::MPI_Comm_get_errhandler(base, saved.as_mut_ptr()) };
-        let mut saved =
-            (saved_status == ffi::MPI_SUCCESS as i32).then(|| unsafe { saved.assume_init() });
-        let result: Result<Vec<_>, Fatal> = (|| {
-            self.coordinate_result(check(saved_status, "MPI_Comm_get_errhandler"))?;
+    ) -> Result<[Vec<SimpleCommunicator>; N], Fatal> {
+        let bases = bases.map(|comm| comm.as_raw());
+        let mut saved = [None; N];
+        let setup = bases.iter().zip(&mut saved).try_for_each(|(&base, slot)| {
+            let mut handler = std::mem::MaybeUninit::uninit();
+            // SAFETY: base is live, and MPI initializes handler on success.
+            let status = unsafe { ffi::MPI_Comm_get_errhandler(base, handler.as_mut_ptr()) };
+            check(status, "MPI_Comm_get_errhandler")?;
+            // SAFETY: the successful get initialized handler and owns a reference.
+            *slot = Some(unsafe { handler.assume_init() });
             // MPI_Comm_dup uses the input communicator's handler and inherits it.
             // SAFETY: the base and predefined handler are live.
             let status =
                 unsafe { ffi::MPI_Comm_set_errhandler(base, ffi::RSMPI_ERRORS_RETURN_fn()) };
-            self.coordinate_result(check(status, "MPI_Comm_set_errhandler"))?;
-            (0..count)
-                .map(|_| {
+            check(status, "MPI_Comm_set_errhandler")
+        });
+        let result = self.coordinate_result(setup).and_then(|()| {
+            let mut comms = std::array::from_fn(|_| Vec::new());
+            for (base, group) in bases.into_iter().zip(&mut comms) {
+                for _ in 0..count {
                     // SAFETY: MPI is initialized; COMM_NULL is the output sentinel.
                     let mut raw = unsafe { ffi::RSMPI_COMM_NULL };
                     let status = duplicate(base, &mut raw);
@@ -203,19 +207,23 @@ impl<'mpi> Grid<'mpi> {
                     // any peer may not have received a valid handle.
                     self.coordinate_result(check(status, "MPI_Comm_dup"))?;
                     // SAFETY: successful dup produces a new owned intracommunicator.
-                    Ok(unsafe { SimpleCommunicator::from_raw(raw) })
-                })
-                .collect()
-        })();
-        let restored = if let Some(ref mut saved) = saved {
-            // SAFETY: the successful get owns one reference which must be freed.
-            let status = unsafe { ffi::MPI_Comm_set_errhandler(base, *saved) };
-            let freed = unsafe { ffi::MPI_Errhandler_free(saved) };
-            check(status, "MPI_Comm_set_errhandler (restore)")
-                .and(check(freed, "MPI_Errhandler_free"))
-        } else {
-            Ok(())
-        };
+                    group.push(unsafe { SimpleCommunicator::from_raw(raw) });
+                }
+            }
+            Ok(comms)
+        });
+        let mut restored = Ok(());
+        for (base, handler) in bases.into_iter().zip(saved) {
+            if let Some(mut handler) = handler {
+                // SAFETY: both the base and its saved handler are live.
+                let status = unsafe { ffi::MPI_Comm_set_errhandler(base, handler) };
+                // SAFETY: the successful get owns one reference which must be freed.
+                let freed = unsafe { ffi::MPI_Errhandler_free(&mut handler) };
+                restored = restored
+                    .and(check(status, "MPI_Comm_set_errhandler (restore)"))
+                    .and(check(freed, "MPI_Errhandler_free"));
+            }
+        }
         let restored = self.coordinate_result(restored);
         let comms = result?;
         restored?;
@@ -276,7 +284,7 @@ impl<'mpi> Grid<'mpi> {
     /// error-handler failure, or a setup failure on a peer rank.
     pub fn prepare_full_pipelines(&self, count: usize) -> Result<Vec<Communicator<'mpi>>, Fatal> {
         self.coordinate_pipeline_count(count)?;
-        let comms = self.duplicate_with_errors_return(&self.world, count, comm_dup)?;
+        let [comms] = self.duplicate_with_errors_return([&self.world], count, comm_dup)?;
         Ok(comms
             .into_iter()
             .map(|comm| Communicator {
@@ -308,9 +316,11 @@ impl<'mpi> Grid<'mpi> {
     {
         self.coordinate_pipeline_count(count)?;
 
-        let row_comms = self.duplicate_with_errors_return(&self.row, count, comm_dup)?;
-        let col_comms = self.duplicate_with_errors_return(&self.col, count, comm_dup)?;
-        let full_comms = self.duplicate_with_errors_return(&self.world, count, comm_dup)?;
+        let [row_comms, col_comms, full_comms] = self.duplicate_with_errors_return(
+            [&self.row, &self.col, &self.world],
+            count,
+            comm_dup,
+        )?;
 
         let mut wrap = |comms: Vec<SimpleCommunicator>| -> Vec<Chain<Communicator<'mpi>>> {
             comms
@@ -348,7 +358,7 @@ fn pipeline_setup_failures_are_coordinated() {
     let original = unsafe { test_errhandler(base) };
     let mut successful_duplicate = None;
     let mut calls = 0;
-    let result = grid.duplicate_with_errors_return(&grid.col, 2, |base, out| {
+    let result = grid.duplicate_with_errors_return([&grid.col], 2, |base, out| {
         // SAFETY: called inside the duplicate step with a live communicator.
         assert_eq!(
             unsafe { test_errhandler(base) },

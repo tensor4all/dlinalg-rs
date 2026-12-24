@@ -366,8 +366,7 @@ fn all_bits<T: Element>(output: &Tridiagonal<T>) -> Vec<(u64, u64)> {
     values
 }
 
-/// `thorough` adds the special inputs and the comparison between modes.
-fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, thorough: bool) {
+fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
     let cases = [
         // Band width equal to the tile size; blocks of one band width.
         case((16, 4, 4, 4), 4, 4, true),
@@ -399,9 +398,6 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
     for case in cases {
         let output = reduce::<T>(grid, &mut exec, false, case, Input::Random);
         verify(world, grid, case, Input::Random, &output);
-    }
-    if !thorough {
-        return;
     }
     for input in [
         Input::ZeroColumns,
@@ -512,9 +508,16 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
     let d = output.diagonal.iter().map(|&x| T::wide_real(x));
     let e = output.off_diagonal.iter().map(|&x| T::wide_real(x));
     let bound = 100.0 * case.n as f64 * T::EPS * norm(&full);
-    assert!((d.clone().sum::<f64>() - trace).abs() <= bound * case.n as f64);
+    assert!((d.clone().sum::<f64>() - trace).abs() <= bound);
     let squares = d.map(|x| x * x).sum::<f64>() + 2.0 * e.map(|x| x * x).sum::<f64>();
     assert!((squares.sqrt() - norm(&full)).abs() <= bound);
+}
+
+fn check_larfg_nan_tail<T: Element>() {
+    let mut x = [T::new(1.0, 0.0), T::new(f64::NAN, 0.0)];
+    let tau = T::larfg(&mut x);
+    assert!(tau.wide().re.is_nan());
+    assert!(x[0].wide().re.is_nan());
 }
 
 /// Fixed near-`MAX` regression check for `TridiagScalar::larfg`, where
@@ -737,8 +740,12 @@ fn main() {
     check_larfg_near_limit::<f64>();
     check_larfg_near_limit::<Complex32>();
     check_larfg_near_limit::<Complex64>();
-    check::<f32>(&world, &grid, &pool, true);
-    check::<f64>(&world, &grid, &pool, true);
-    check::<Complex32>(&world, &grid, &pool, true);
-    check::<Complex64>(&world, &grid, &pool, true);
+    check_larfg_nan_tail::<f32>();
+    check_larfg_nan_tail::<f64>();
+    check_larfg_nan_tail::<Complex32>();
+    check_larfg_nan_tail::<Complex64>();
+    check::<f32>(&world, &grid, &pool);
+    check::<f64>(&world, &grid, &pool);
+    check::<Complex32>(&world, &grid, &pool);
+    check::<Complex64>(&world, &grid, &pool);
 }

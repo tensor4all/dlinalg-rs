@@ -231,7 +231,13 @@ macro_rules! tridiag_scalar {
                 let (re, im) = parts(*head);
                 let tail_scale = tail.iter().fold(0.0 as $f, |m, &x| {
                     let (a, b) = parts(x);
-                    m.max(a.abs()).max(b.abs())
+                    // Float::max ignores NaN; preserve it so the zero-tail
+                    // fast path cannot mistake a NaN tail for zeros.
+                    if m.is_nan() || a.is_nan() || b.is_nan() {
+                        <$f>::NAN
+                    } else {
+                        m.max(a.abs()).max(b.abs())
+                    }
                 });
                 if tail_scale == 0.0 && im == 0.0 {
                     return join(0.0, 0.0);
@@ -386,7 +392,8 @@ impl Layout {
     }
 
     /// The reflectors computed by rank `from` and stored by rank `to`, in the
-    /// order in which they are exchanged.
+    /// order in which they are exchanged. Filtering is repeated per peer;
+    /// at large matrix sizes and rank counts, scan work can dominate packing.
     fn reflectors(
         self,
         dist: Distribution,
@@ -410,7 +417,8 @@ impl Layout {
     }
 
     /// The band entries held by rank `from` of the input and needed by rank
-    /// `to`: `(block, row, column)`.
+    /// `to`: `(block, row, column)`. Enumeration is repeated per peer, as
+    /// with the reflector exchange above.
     fn entries(
         self,
         dist: Distribution,
