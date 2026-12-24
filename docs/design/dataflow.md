@@ -206,7 +206,7 @@ Measured on one rank (`cargo test --release -p dlinalg --features mpi --lib -- -
 | 64 | 7.2 | 1.3–2.6 | 2.7 |
 | 128 | 10.8 | 3.2–4.4 | 3.1 |
 
-Two things limit the tasks. The lag of two chunks between sweeps bounds the speedup by about `n / (4 * block)`, which grows with the order. Blocks narrow enough to lift that bound make tasks so short that the executor dominates: at band width 16, blocks of 16 columns are several times slower than the sequential run. So the tasks are up to three times slower than the semaphore scheme at narrow bands and level with it at band width 128. This was judged acceptable for now. The fallback is a resumable task that returns to the queue until a counter reaches a value.
+Two things limit the tasks. The lag of two chunks between sweeps bounds the speedup by about `n / (4 * block)`, which grows with the order. Blocks narrow enough to lift that bound make tasks so short that the executor dominates: at band width 16, blocks of 16 columns are several times slower than the sequential run. The shared-host measurements do not establish a stable slowdown relative to the semaphore scheme. In particular, at band width 32 the recorded times are 2.2 s for chunks and 1.5–1.6 s for the semaphore scheme, not a controlled speed ratio. The resumable-task fallback is separate work.
 
 ## 8. Memory safety
 
