@@ -195,6 +195,10 @@ impl<'env, T: BandScalar> Window<'env, T> {
 /// of workers on the same process grid, given an MPI library whose reductions
 /// are repeatable.
 ///
+/// As in DLA-Future: norms are summed without scaling, so entries beyond ~1e19
+/// in `f32` can overflow; an already banded input stays banded and within the
+/// error bound, but signs may flip.
+///
 /// MPI errors end the job, as configured by [`Grid::flow_options`], which is
 /// applied to `options`.
 ///
