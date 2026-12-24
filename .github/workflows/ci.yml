@@ -62,6 +62,7 @@ jobs:
           components: clippy
       - run: sudo apt-get update && sudo apt-get install -y libclang-dev ${{ matrix.packages }}
       - run: cargo clippy --locked -p dlinalg --features mpi --all-targets --profile ci
+      - run: cargo test --locked -p dlinalg --features mpi --lib --profile ci
       - name: MPI kernels on 1x1, 2x2 and 2x3 grids
         run: |
           for ranks in 1 4 6; do

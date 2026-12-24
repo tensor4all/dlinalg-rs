@@ -355,6 +355,10 @@ pub fn cholesky<T: CholeskyScalar>(
 // Keep the reduction identity outside the range of valid 1-based pivots.
 const NO_FAILED_PIVOT: i64 = i64::MAX;
 
+fn record_pivot(status: &mut i64, start: usize, index: usize) {
+    *status = (*status).min((start + index + 1) as i64);
+}
+
 fn pivot_info(reduced: i64) -> usize {
     if reduced == NO_FAILED_PIVOT {
         0
@@ -509,7 +513,7 @@ fn potrf<'env, T: CholeskyScalar>(
         if let Err(LltError::NonPositivePivot { index }) = factored {
             // The order fits, as checked on entry.
             let mut status = ctx.write(&status);
-            *status = (*status).min((start + index + 1) as i64);
+            record_pivot(&mut status, start, index);
         }
     });
 }
@@ -612,13 +616,13 @@ fn gemm<'env, T: CholeskyScalar>(
 
 #[cfg(test)]
 mod tests {
-    use super::{NO_FAILED_PIVOT, pivot_info};
+    use super::{NO_FAILED_PIVOT, pivot_info, record_pivot};
 
     #[test]
     fn reports_last_pivot_at_maximum_order() {
-        let order = i64::from(i32::MAX);
-        let reduced = [NO_FAILED_PIVOT, order].into_iter().min().unwrap();
-        assert_eq!(pivot_info(reduced), order as usize);
+        let mut status = NO_FAILED_PIVOT;
+        record_pivot(&mut status, i32::MAX as usize - 1, 0);
+        assert_eq!(pivot_info(status), i32::MAX as usize);
         assert_eq!(pivot_info(NO_FAILED_PIVOT), 0);
     }
 }
