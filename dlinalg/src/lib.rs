@@ -31,6 +31,13 @@ pub use triangular::solve_lower_adjoint;
 mod tile_tasks;
 
 #[cfg(feature = "mpi")]
+mod band_reduction;
+#[cfg(feature = "mpi")]
+mod t_factor;
+#[cfg(feature = "mpi")]
+pub use band_reduction::{BandReduction, BandScalar, reduction_to_band};
+
+#[cfg(feature = "mpi")]
 mod panel_broadcast;
 #[cfg(feature = "mpi")]
 pub use panel_broadcast::{broadcast_panel, broadcast_panel_transposed};
