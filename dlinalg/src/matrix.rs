@@ -29,6 +29,17 @@ impl<T: Clone> Matrix<T> {
 }
 
 impl<T> Matrix<T> {
+    /// Distribution of the matrix.
+    pub fn distribution(&self) -> Distribution {
+        self.distribution
+    }
+
+    /// Read-only view of the local elements.
+    pub fn local(&self) -> MatRef<'_, T> {
+        let (rows, cols) = self.distribution.local_shape();
+        MatRef::from_column_major_slice_with_stride(&self.data, rows, cols, rows.max(1))
+    }
+
     /// Borrow the storage as a distributed matrix view.
     pub fn view_mut(&mut self) -> MatrixMut<'_, T> {
         MatrixMut::from_scalapack(
