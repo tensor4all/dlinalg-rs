@@ -12,7 +12,7 @@ use colmat::{
     linalg::matmul::matmul,
     traits::{
         ComplexField,
-        math_utils::{absmax, max, mul_real, real},
+        math_utils::{abs1, imag, max, mul_real, real},
     },
 };
 use dlinalg_flow::{Chain, Data, Flow, Options, Priority, Stats, Use, run};
@@ -210,9 +210,11 @@ impl<'env, T: BandScalar> Window<'env, T> {
 /// of workers on the same process grid, given an MPI library whose reductions
 /// are repeatable.
 ///
-/// As in DLA-Future: norms are summed without scaling, so entries beyond ~1e19
-/// in `f32` can overflow; an already banded input stays banded and within the
-/// error bound, but signs may flip.
+/// Panel columns are scaled by their maximum component magnitude
+/// (`max(|re|, |im|)`) before summing squares and forming each reflector,
+/// avoiding intermediate overflow and underflow whenever the column norm fits
+/// in the scalar type. As in DLA-Future, an already banded input stays banded
+/// and within the error bound, but signs may flip.
 ///
 /// MPI errors end the job, as configured by [`Grid::flow_options`], which is
 /// applied to `options`.
@@ -409,14 +411,16 @@ fn factor_panel<'env, T: BandScalar>(
             let mine = || (member.index()..windows.len()).step_by(member.width());
             for j in 0..k {
                 if member.index() == 0 {
-                    // Choose a common scale before squaring, so at least one
-                    // nonzero component has magnitude one after scaling.
+                    // Scale by the column's maximum |re| or |im| before
+                    // squaring, so every scaled component lies in [-1, 1] and
+                    // at least one real or imaginary component has magnitude 1
+                    // for any finite nonzero column.
                     let zero = real(&T::ZERO);
                     let mut scale = zero;
                     for (p, window) in windows.iter().enumerate() {
                         window.read(&member.read(&window.tile), |a| {
                             for i in if has_head && p == 0 { j } else { 0 }..a.nrows() {
-                                scale = max(&scale, &absmax(&a[(i, j)]));
+                                scale = max(&scale, &component_abs_max(&a[(i, j)]));
                             }
                         });
                     }
@@ -971,3 +975,20 @@ fn accumulate<'env, T: BandScalar>(
         });
     });
 }
+
+/// Largest absolute real or imaginary component of `value`.
+///
+/// Unlike `colmat::traits::math_utils::absmax`, which computes `|re| + |im|`
+/// for complex scalars and can overflow near `MAX`, taking `max(|re|, |im|)`
+/// stays finite for every finite scalar and is identical to `|value|` for real
+/// types.
+fn component_abs_max<T: ComplexField>(value: &T) -> T::Real {
+    if const { T::IS_REAL } {
+        abs1(value)
+    } else {
+        max(&abs1(&real(value)), &abs1(&imag(value)))
+    }
+}
+
+#[cfg(test)]
+mod tests;

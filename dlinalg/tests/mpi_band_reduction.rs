@@ -12,6 +12,7 @@ use threadteam::{Exec, Pool};
 
 trait Element: BandScalar + std::fmt::Debug {
     const EPS: f64;
+    const MAX: f64;
     /// The imaginary part is dropped by real types.
     fn new(re: f64, im: f64) -> Self;
     fn wide(self) -> Complex64;
@@ -21,6 +22,7 @@ macro_rules! real {
     ($t:ty) => {
         impl Element for $t {
             const EPS: f64 = <$t>::EPSILON as f64;
+            const MAX: f64 = <$t>::MAX as f64;
             fn new(re: f64, _: f64) -> Self {
                 re as $t
             }
@@ -34,6 +36,7 @@ macro_rules! complex {
     ($t:ty, $r:ty) => {
         impl Element for $t {
             const EPS: f64 = <$r>::EPSILON as f64;
+            const MAX: f64 = <$r>::MAX as f64;
             fn new(re: f64, im: f64) -> Self {
                 <$t>::new(re as $r, im as $r)
             }
@@ -82,6 +85,9 @@ enum Input {
     Large,
     /// Nonzero entries whose squares underflow in single precision.
     Small,
+    /// Nonzero entries near the type's maximum whose `|re| + |im|` overflows
+    /// for complex types while the column norm stays finite.
+    NearMax,
 }
 
 /// Entry of the Hermitian input, from a fixed pseudo-random sequence.
@@ -92,7 +98,7 @@ fn entry<T: Element>(input: Input, case: Case, i: usize, j: usize) -> T {
         Input::ZeroColumns => [0, 3, 4].contains(&row) || [0, 3, 4].contains(&col),
         Input::Banded => row - col > case.band,
         Input::Diagonal => row != col,
-        Input::Large | Input::Small => col != 0 || row == 0,
+        Input::Large | Input::Small | Input::NearMax => col != 0 || row == 0,
     };
     if zero {
         return T::ZERO;
@@ -102,6 +108,18 @@ fn entry<T: Element>(input: Input, case: Case, i: usize, j: usize) -> T {
     }
     if input == Input::Small {
         return T::new(1e-30, 0.0);
+    }
+    if input == Input::NearMax {
+        let (re, im) = if row == 1 {
+            (0.1 * T::MAX, -0.1 * T::MAX)
+        } else {
+            (0.55 * T::MAX, 0.6 * T::MAX)
+        };
+        return if i >= j {
+            T::new(re, im)
+        } else {
+            T::new(re, -im)
+        };
     }
     let value = |salt: u64| {
         let mut x = (row as u64 * 1009 + col as u64 + salt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -194,6 +212,25 @@ fn norm(a: &[Complex64]) -> f64 {
     a.iter().map(|x| x.norm_sqr()).sum::<f64>().sqrt()
 }
 
+/// Largest power of two not exceeding the maximum `|re|` or `|im|` of `a`, or
+/// `1.0` for zero/non-finite inputs. Dividing `a` and `band` by this scale
+/// keeps mantissa bits exact while preventing overflow in the verification
+/// products and Frobenius norm for inputs near `f64::MAX`.
+fn power_of_two_scale(a: &[Complex64]) -> f64 {
+    let max = a
+        .iter()
+        .fold(0.0_f64, |acc, x| acc.max(x.re.abs()).max(x.im.abs()));
+    if !max.is_finite() || max == 0.0 {
+        return 1.0;
+    }
+    let exp_bits = max.to_bits() & (0x7ff_u64 << 52);
+    if exp_bits == 0 {
+        max
+    } else {
+        f64::from_bits(exp_bits)
+    }
+}
+
 fn verify<T: Element>(
     world: &SimpleCommunicator,
     grid: &Grid<'_>,
@@ -242,6 +279,14 @@ fn verify<T: Element>(
         }
     }
     let taus = sum(world, &mine);
+    assert!(
+        result.iter().all(|x| x.re.is_finite() && x.im.is_finite()),
+        "non-finite output: {context}"
+    );
+    assert!(
+        taus.iter().all(|t| t.re.is_finite() && t.im.is_finite()),
+        "non-finite tau: {context}"
+    );
     for (panel, values) in output.taus.iter().enumerate() {
         for (i, tau) in values.iter().enumerate() {
             assert_eq!(tau.wide(), taus[panel * b + i], "replicas: {context}");
@@ -260,6 +305,10 @@ fn verify<T: Element>(
                 band[i + j * n] = if i >= j { stored } else { stored.conj() };
             }
         }
+    }
+    let entry_scale = power_of_two_scale(&a);
+    for x in a.iter_mut().chain(band.iter_mut()) {
+        *x = Complex64::new(x.re / entry_scale, x.im / entry_scale);
     }
     let scale = norm(&a);
     // a <- H^H a H and q <- q H for the reflectors in order.
@@ -348,9 +397,15 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
         let output = reduce::<T>(grid, &mut exec, false, case, Input::Random);
         verify(world, grid, case, Input::Random, &output);
     }
-    // One reflector with head and tail 8e18: the reciprocal must not overflow.
+    // One reflector with extreme magnitudes:
+    // - Large (8e18): the unscaled squared norm and complex reciprocal would
+    //   overflow in single precision.
+    // - Small (1e-30): the unscaled squared norm would underflow in single
+    //   precision.
+    // - NearMax (~0.6 * MAX): `|re| + |im|` overflows for complex scalars while
+    //   the column norm stays finite.
     let extreme = case(3, 2, 2, 1, false);
-    for input in [Input::Large, Input::Small] {
+    for input in [Input::Large, Input::Small, Input::NearMax] {
         let output = reduce::<T>(grid, &mut exec, false, extreme, input);
         verify(world, grid, extreme, input, &output);
     }
