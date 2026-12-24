@@ -33,14 +33,6 @@ use crate::{
     mpi::{Grid, Pipelines, Scalar},
 };
 
-/// Largest matrix order accepted by [`cholesky`]. Kept strictly below
-/// `i32::MAX` so every 1-based failure index fits in `i32` as well as `u64`.
-const MAX_ORDER: usize = (i32::MAX - 1) as usize;
-/// Reduction sentinel representing success (no non-positive pivot).
-const NO_FAILURE: u64 = u64::MAX;
-
-const _: () = assert!((MAX_ORDER as u64) < NO_FAILURE);
-
 /// Scalars supported by [`cholesky`]: `f32`, `f64`, `c32` and `c64`.
 pub trait CholeskyScalar: Scalar + ComplexField + Send + Sync {
     /// The value `-1`.
@@ -186,7 +178,7 @@ struct Workspace<T> {
 /// # Panics
 /// Panics if the matrix is not square, its row and column tiles differ in size
 /// or do not meet on the diagonal, it is not distributed over `grid`, or its
-/// order exceeds `i32::MAX - 1`.
+/// order exceeds `i32::MAX`.
 pub fn cholesky<T: CholeskyScalar>(
     exec: &mut Exec<'_>,
     options: Options,
@@ -199,7 +191,7 @@ pub fn cholesky<T: CholeskyScalar>(
     let (col_nb, col_ranks, c, col_offset) = cols.layout();
     let n = rows.len();
     assert_eq!(n, cols.len(), "Cholesky requires a square matrix");
-    assert!(n <= MAX_ORDER, "matrix order exceeds i32::MAX - 1");
+    assert!(i32::try_from(n).is_ok(), "matrix order exceeds i32::MAX");
     assert_eq!(nb, col_nb, "Cholesky requires square tiles");
     assert_eq!(row_offset, col_offset, "tiles must meet on the diagonal");
     let (nr, nc) = grid.shape();
@@ -272,7 +264,7 @@ pub fn cholesky<T: CholeskyScalar>(
                 .iter_mut()
                 .map(|b| b.as_mut().map(|b| b.register(f)))
                 .collect();
-            let info = f.register(NO_FAILURE);
+            let info = f.register(i32::MAX);
 
             for k in 0..nt {
                 let kr = rows.tile_owner(k).expect("tile owner");
@@ -350,8 +342,8 @@ pub fn cholesky<T: CholeskyScalar>(
                 },
             );
             let info = *f.wait(&info);
-            if info != NO_FAILURE {
-                result.store(usize::try_from(info).expect("order fits in usize"), SeqCst);
+            if info != i32::MAX {
+                result.store(info as usize, SeqCst);
             }
         })
     };
@@ -485,7 +477,7 @@ fn potrf<'env, T: CholeskyScalar>(
     k: usize,
     start: usize,
     tile: &Data<Tile<'env, T>>,
-    info: &Data<u64>,
+    info: &Data<i32>,
 ) {
     let (output, status) = (tile.clone(), info.clone());
     f.task(Priority::High, &[tile.write(), info.write()], move |ctx| {
@@ -507,9 +499,9 @@ fn potrf<'env, T: CholeskyScalar>(
         );
         drop(active);
         if let Err(LltError::NonPositivePivot { index }) = factored {
-            // Every 1-based pivot index is in `1..=n <= MAX_ORDER < NO_FAILURE`.
+            // The order fits, as checked on entry.
             let mut status = ctx.write(&status);
-            *status = (*status).min((start + index + 1) as u64);
+            *status = (*status).min((start + index + 1) as i32);
         }
     });
 }
