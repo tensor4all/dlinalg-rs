@@ -13,6 +13,11 @@ pub use panel::{Panel, PanelAxis};
 pub mod mpi;
 
 #[cfg(feature = "mpi")]
+mod cholesky;
+#[cfg(feature = "mpi")]
+pub use cholesky::{CholeskyReport, CholeskyScalar, cholesky};
+
+#[cfg(feature = "mpi")]
 mod gen_to_std;
 #[cfg(feature = "mpi")]
 pub use gen_to_std::gen_to_std;
