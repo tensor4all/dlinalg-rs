@@ -29,5 +29,10 @@ name = "mpi_cholesky"
 harness = false
 required-features = ["mpi"]
 
+[[test]]
+name = "mpi_gen_to_std"
+harness = false
+required-features = ["mpi"]
+
 [lints]
 workspace = true
