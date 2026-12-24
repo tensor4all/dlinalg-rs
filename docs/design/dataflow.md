@@ -197,16 +197,24 @@ This needs no new task kind, and no shared mutable band. Its costs are more task
 
 Across ranks the blocks are dealt in groups. At a group boundary the first `band` columns of the next block (all of it, if it is narrower than two bands) are a datum of their own, which visits the previous rank for each chunk that needs it, and the reflector moves on to the next rank.
 
-Measured on one rank (`cargo test --release -p dlinalg --features mpi --lib -- --ignored --nocapture`): `f64`, order 8192, 8 threads, best of 3, on an i9-13900HX shared with other jobs, inside a container, without pinning or a performance governor. These are indications, not benchmarks. "One thread per sweep" is the semaphore scheme with a lock per `band` columns, its times ranging over several runs with the load of the host. The tasks used blocks of 256 columns, the fastest or close to it at each band width, which is the default.
+Measured on one rank with 4 cores pinned via `taskset -c 0-3` on an idle slot (AMD Ryzen AI 9 HX 470, 12 cores, SMT off, `performance` governor, boost enabled, `top` 99.2% idle before launch):
 
-| Band | Sequential (s) | One thread per sweep (s) | Tasks (s) |
-|---:|---:|---:|---:|
-| 16 | 5.6 | 0.7–2.1 | 2.2 |
-| 32 | 5.6 | 1.5–1.6 | 2.2 |
-| 64 | 7.2 | 1.3–2.6 | 2.7 |
-| 128 | 10.8 | 3.2–4.4 | 3.1 |
+```sh
+taskset -c 0-3 env DLINALG_B2T_N=4096 DLINALG_B2T_THREADS=4 \
+  DLINALG_B2T_BANDS=16,32,64,128 \
+  cargo bench --locked -p dlinalg --features mpi --bench band_to_tridiag
+```
 
-Two things limit the tasks. The lag of two chunks between sweeps bounds the speedup by about `n / (4 * block)`, which grows with the order. Blocks narrow enough to lift that bound make tasks so short that the executor dominates: at band width 16, blocks of 16 columns are several times slower than the sequential run. The shared-host measurements do not establish a stable slowdown relative to the semaphore scheme. In particular, at band width 32 the recorded times are 2.2 s for chunks and 1.5–1.6 s for the semaphore scheme, not a controlled speed ratio. The resumable-task fallback is separate work.
+`f64`, order 4096, 4 threads, best of 3 (s). "One thread per sweep" is the semaphore scheme with a lock per `band` columns. "Tasks (default)" uses `max(2 * band, 256)` columns (256 columns at all four band widths); "Tasks (best)" is the fastest tested block width (`factor * band` for `factor` in 1, 2, 4, 8, 16); "Tasks (1 × band)" is the narrowest block width.
+
+| Band | Sequential (s) | One thread per sweep (s) | Tasks, default 256 (s) | Tasks, best (s) | Tasks, 1 × band (s) | Default / semaphore | 1 × band / semaphore |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1.439 | 0.361 | 0.597 | 0.597 (256) | 1.760 | 1.65× | 4.88× |
+| 32 | 2.413 | 0.641 | 0.891 | 0.878 (128) | 1.420 | 1.39× | 2.22× |
+| 64 | 4.425 | 1.193 | 1.513 | 1.431 (128) | 1.572 | 1.27× | 1.32× |
+| 128 | 8.230 | 2.335 | 2.713 | 2.494 (128) | 2.494 | 1.16× | 1.07× |
+
+Two things limit the tasks. The lag of two chunks between sweeps bounds the speedup by about `n / (4 * block)`, which grows with the order (at `n = 4096` and 256-column blocks, at most ~4 sweeps overlap). Blocks narrow enough to lift that bound make tasks so short that the executor dominates: at `1 × band`, the >= 2× slowdown relative to the semaphore scheme persists under pinned cores (`4.88×` at band 16, where `inline` already takes 2.922 s vs 1.439 s sequential, and `2.22×` at band 32, where `inline` takes 3.165 s). At the default 256-column block width on 4 pinned cores, tasks stay within 1.16×–1.65× of one thread per sweep (1.65× at band 16, 1.39× at band 32). Whether to add the resumable-task fallback is decided separately.
 
 ## 8. Memory safety
 

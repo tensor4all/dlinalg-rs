@@ -191,7 +191,11 @@ fn main() {
     let (universe, _) =
         mpi::initialize_with_threading(Threading::Funneled).expect("initialize MPI");
     let grid = Grid::new(&universe, 1, 1).unwrap();
-    let pool = Pool::builder().threads(threads).build().unwrap();
+    let pool = Pool::builder()
+        .threads(threads)
+        .acquire_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
     for band in bands {
         let axis = Axis::new(n, band, band, 1, 0, 0, 0);
         let dist = Distribution {

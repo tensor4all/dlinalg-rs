@@ -686,6 +686,12 @@ fn check_pipeline_setup_error(world: &SimpleCommunicator, grid: &Grid<'_>, pool:
     // 1. Asymmetric pipeline count: rank 0 asks for 0 pipelines (invalid),
     //    peers ask for 2. Every rank must return Err without entering
     //    MPI_Comm_dup or any subsequent collective alone.
+    let err = grid
+        .prepare_full_pipelines(if rank == 0 { 0 } else { 2 })
+        .err()
+        .expect("asymmetric zero full-pipeline count must fail on all ranks");
+    assert!(!err.to_string().is_empty());
+
     let err = band_to_tridiagonal_with_pipelines(
         &mut exec,
         Options::default(),

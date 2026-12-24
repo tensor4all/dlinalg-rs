@@ -170,24 +170,30 @@ impl<'mpi> Grid<'mpi> {
         options
     }
 
-    /// Collectively create `count` independent chains for each grid direction.
-    /// Call during outer submission, before submitting work on any chain.
-    ///
-    /// Failures are coordinated across all ranks of the grid so that if any
-    /// rank fails validation or error-handler setup, every rank returns `Err`
-    /// without entering subsequent collectives alone.
-    ///
-    /// # Errors
-    /// Returns an error for a zero or mismatched count, an MPI error-handler
-    /// setup failure, or a setup failure on a peer rank.
-    pub fn pipelines<'env>(
-        &self,
-        flow: &mut Flow<'_, 'env>,
+    fn duplicate_with_errors_return(
+        base: &SimpleCommunicator,
         count: usize,
-    ) -> Result<Pipelines<'mpi>, Fatal>
-    where
-        'mpi: 'env,
-    {
+        first_error: &mut Option<Fatal>,
+    ) -> Vec<SimpleCommunicator> {
+        (0..count)
+            .map(|_| {
+                let comm = base.duplicate();
+                // SAFETY: valid duplicate; set its local error policy before use.
+                if let Err(err) = check(
+                    unsafe {
+                        ffi::MPI_Comm_set_errhandler(comm.as_raw(), ffi::RSMPI_ERRORS_RETURN_fn())
+                    },
+                    "MPI_Comm_set_errhandler",
+                ) && first_error.is_none()
+                {
+                    *first_error = Some(err);
+                }
+                comm
+            })
+            .collect()
+    }
+
+    fn coordinate_pipeline_count(&self, count: usize) -> Result<(), Fatal> {
         let local_count = i64::try_from(count).unwrap_or(-1);
         if self.world.size() > 1 {
             let local_bounds = [local_count, local_count.saturating_neg()];
@@ -215,32 +221,64 @@ impl<'mpi> Grid<'mpi> {
         } else if local_count < 0 {
             return Err(Fatal::new("MPI pipeline count exceeds i64::MAX"));
         }
+        Ok(())
+    }
+
+    /// Collectively create `count` independent full-grid communicators before
+    /// entering `Flow`.
+    ///
+    /// Unlike [`pipelines`](Self::pipelines), this skips row and column
+    /// communicator duplicates when an algorithm only communicates on the full
+    /// grid. Failures are coordinated across all ranks of the grid so that if
+    /// any rank fails validation or error-handler setup, every rank returns
+    /// `Err` without entering subsequent collectives alone.
+    ///
+    /// # Errors
+    /// Returns an error for a zero or mismatched count, an MPI error-handler
+    /// setup failure, or a setup failure on a peer rank.
+    pub fn prepare_full_pipelines(&self, count: usize) -> Result<Vec<Communicator<'mpi>>, Fatal> {
+        self.coordinate_pipeline_count(count)?;
+        let mut first_error: Option<Fatal> = None;
+        let comms = Self::duplicate_with_errors_return(&self.world, count, &mut first_error);
+        self.coordinate_result(match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        })?;
+        Ok(comms
+            .into_iter()
+            .map(|comm| Communicator {
+                comm,
+                tag_ub: self.tag_ub,
+                _universe: self.universe,
+                _local: PhantomData,
+            })
+            .collect())
+    }
+
+    /// Collectively create `count` independent chains for each grid direction.
+    /// Call during outer submission, before submitting work on any chain.
+    ///
+    /// Failures are coordinated across all ranks of the grid so that if any
+    /// rank fails validation or error-handler setup, every rank returns `Err`
+    /// without entering subsequent collectives alone.
+    ///
+    /// # Errors
+    /// Returns an error for a zero or mismatched count, an MPI error-handler
+    /// setup failure, or a setup failure on a peer rank.
+    pub fn pipelines<'env>(
+        &self,
+        flow: &mut Flow<'_, 'env>,
+        count: usize,
+    ) -> Result<Pipelines<'mpi>, Fatal>
+    where
+        'mpi: 'env,
+    {
+        self.coordinate_pipeline_count(count)?;
 
         let mut first_error: Option<Fatal> = None;
-        let mut duplicate_group = |base: &SimpleCommunicator| -> Vec<SimpleCommunicator> {
-            (0..count)
-                .map(|_| {
-                    let comm = base.duplicate();
-                    // SAFETY: valid duplicate; set its local error policy before use.
-                    if let Err(err) = check(
-                        unsafe {
-                            ffi::MPI_Comm_set_errhandler(
-                                comm.as_raw(),
-                                ffi::RSMPI_ERRORS_RETURN_fn(),
-                            )
-                        },
-                        "MPI_Comm_set_errhandler",
-                    ) && first_error.is_none()
-                    {
-                        first_error = Some(err);
-                    }
-                    comm
-                })
-                .collect()
-        };
-        let row_comms = duplicate_group(&self.row);
-        let col_comms = duplicate_group(&self.col);
-        let full_comms = duplicate_group(&self.world);
+        let row_comms = Self::duplicate_with_errors_return(&self.row, count, &mut first_error);
+        let col_comms = Self::duplicate_with_errors_return(&self.col, count, &mut first_error);
+        let full_comms = Self::duplicate_with_errors_return(&self.world, count, &mut first_error);
 
         self.coordinate_result(match first_error {
             Some(error) => Err(error),

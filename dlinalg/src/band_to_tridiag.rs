@@ -593,9 +593,45 @@ pub fn band_to_tridiagonal<T: TridiagScalar>(
     band: usize,
     blocks: BulgeBlocks,
 ) -> Result<Tridiagonal<T>, Fatal> {
-    band_to_tridiagonal_with_pipelines(exec, options, grid, matrix, band, blocks, |grid, f| {
-        grid.pipelines(f, 2)
-    })
+    let (layout, me, dist, col_ranks, n) = validate_inputs(grid, matrix, band, blocks);
+    let tags = grid.coordinate_result(TagCounter::new(grid.tag_upper_bound()))?;
+    let comms = grid.prepare_full_pipelines(2)?;
+    let options = grid.flow_options(options);
+
+    // d in the first half, e in the second.
+    let mut tridiagonal = vec![T::Float::NEG_ZERO; 2 * n];
+    let mut incoming: Vec<Vec<T>> = vec![Vec::new(); layout.ranks];
+    let stats = {
+        let local = matrix.local();
+        let tridiagonal = &mut tridiagonal;
+        let incoming = &mut incoming;
+        run(exec, options, move |f| {
+            let full: Vec<_> = comms.into_iter().map(|comm| f.chain(comm)).collect();
+            submit(
+                f,
+                &full[0],
+                &full[1],
+                tags,
+                layout,
+                me,
+                dist,
+                local,
+                tridiagonal,
+                incoming,
+            );
+        })
+    };
+
+    Ok(assemble_output(
+        dist,
+        layout,
+        me,
+        col_ranks,
+        n,
+        tridiagonal,
+        incoming,
+        stats,
+    ))
 }
 
 /// Like [`band_to_tridiagonal`], using `setup_pipelines` to construct the MPI
@@ -626,6 +662,71 @@ pub fn band_to_tridiagonal_with_pipelines<'mpi, T: TridiagScalar>(
         &mut Flow<'a, 'env>,
     ) -> Result<Pipelines<'mpi>, Fatal>,
 ) -> Result<Tridiagonal<T>, Fatal> {
+    let (layout, me, dist, col_ranks, n) = validate_inputs(grid, matrix, band, blocks);
+    let options = grid.flow_options(options);
+
+    // d in the first half, e in the second.
+    let mut tridiagonal = vec![T::Float::NEG_ZERO; 2 * n];
+    let mut incoming: Vec<Vec<T>> = vec![Vec::new(); layout.ranks];
+    let mut setup_error: Option<Fatal> = None;
+    let stats = {
+        let local = matrix.local();
+        let tridiagonal = &mut tridiagonal;
+        let incoming = &mut incoming;
+        let setup_error = &mut setup_error;
+        run(exec, options, move |f| {
+            let local_setup = setup_pipelines(grid, f).and_then(|pipelines| {
+                if pipelines.full.len() < 2 {
+                    return Err(Fatal::new(
+                        "band_to_tridiagonal requires at least two full-grid MPI pipelines",
+                    ));
+                }
+                let tags = TagCounter::new(grid.tag_upper_bound())?;
+                Ok((pipelines, tags))
+            });
+            let (pipelines, tags) = match grid.coordinate_result(local_setup) {
+                Ok(ready) => ready,
+                Err(error) => {
+                    *setup_error = Some(error);
+                    return;
+                }
+            };
+            submit(
+                f,
+                &pipelines.full[0],
+                &pipelines.full[1],
+                tags,
+                layout,
+                me,
+                dist,
+                local,
+                tridiagonal,
+                incoming,
+            );
+        })
+    };
+    if let Some(error) = setup_error {
+        return Err(error);
+    }
+
+    Ok(assemble_output(
+        dist,
+        layout,
+        me,
+        col_ranks,
+        n,
+        tridiagonal,
+        incoming,
+        stats,
+    ))
+}
+
+fn validate_inputs<T: TridiagScalar>(
+    grid: &Grid<'_>,
+    matrix: &MatrixMut<'_, T>,
+    band: usize,
+    blocks: BulgeBlocks,
+) -> (Layout, usize, Distribution, usize, usize) {
     let dist = matrix.distribution();
     let (nb, row_ranks, r, row_offset) = dist.rows.layout();
     let (col_nb, col_ranks, c, col_offset) = dist.cols.layout();
@@ -662,51 +763,20 @@ pub fn band_to_tridiagonal_with_pipelines<'mpi, T: TridiagScalar>(
         complex: T::COMPLEX,
     };
     let me = r * col_ranks + c;
-    let options = grid.flow_options(options);
+    (layout, me, dist, col_ranks, n)
+}
 
-    // d in the first half, e in the second.
-    let mut tridiagonal = vec![T::Float::NEG_ZERO; 2 * n];
-    let mut incoming: Vec<Vec<T>> = vec![Vec::new(); layout.ranks];
-    let mut setup_error: Option<Fatal> = None;
-    let stats = {
-        let local = matrix.local();
-        let tridiagonal = &mut tridiagonal;
-        let incoming = &mut incoming;
-        let setup_error = &mut setup_error;
-        run(exec, options, move |f| {
-            let local_setup = setup_pipelines(grid, f).and_then(|pipelines| {
-                if pipelines.full.len() < 2 {
-                    return Err(Fatal::new(
-                        "band_to_tridiagonal requires at least two full-grid MPI pipelines",
-                    ));
-                }
-                let tags = TagCounter::new(grid.tag_upper_bound())?;
-                Ok((pipelines, tags))
-            });
-            let (pipelines, tags) = match grid.coordinate_result(local_setup) {
-                Ok(ready) => ready,
-                Err(error) => {
-                    *setup_error = Some(error);
-                    return;
-                }
-            };
-            submit(
-                f,
-                &pipelines,
-                tags,
-                layout,
-                me,
-                dist,
-                local,
-                tridiagonal,
-                incoming,
-            );
-        })
-    };
-    if let Some(error) = setup_error {
-        return Err(error);
-    }
-
+#[allow(clippy::too_many_arguments)]
+fn assemble_output<T: TridiagScalar>(
+    dist: Distribution,
+    layout: Layout,
+    me: usize,
+    col_ranks: usize,
+    n: usize,
+    mut tridiagonal: Vec<T::Float>,
+    incoming: Vec<Vec<T>>,
+    stats: Stats,
+) -> Tridiagonal<T> {
     let mut reflectors = Matrix::new(dist, T::ZERO);
     {
         let mut view = reflectors.view_mut();
@@ -714,10 +784,10 @@ pub fn band_to_tridiagonal_with_pipelines<'mpi, T: TridiagScalar>(
         for (from, data) in incoming.iter().enumerate() {
             for ((sweep, k), v) in layout
                 .reflectors(dist, col_ranks, from, me)
-                .zip(data.chunks_exact(band))
+                .zip(data.chunks_exact(layout.band))
             {
                 let row = layout.reflector_row(sweep, k);
-                let len = band.min(n - layout.step_col(sweep, k));
+                let len = layout.band.min(n - layout.step_col(sweep, k));
                 let lj = dist.cols.local_element(sweep).expect("local column");
                 for (i, &x) in v[..len].iter().enumerate() {
                     let li = dist.rows.local_element(row + i).expect("local row");
@@ -728,12 +798,12 @@ pub fn band_to_tridiagonal_with_pipelines<'mpi, T: TridiagScalar>(
     }
     let off_diagonal = tridiagonal[n..n + n.saturating_sub(1)].to_vec();
     tridiagonal.truncate(n);
-    Ok(Tridiagonal {
+    Tridiagonal {
         diagonal: tridiagonal,
         off_diagonal,
         reflectors,
         stats,
-    })
+    }
 }
 
 /// The task block width which was fastest, or close to it, for band widths
@@ -746,7 +816,8 @@ fn default_chunk(band: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn submit<'env, T: TridiagScalar>(
     f: &mut Flow<'_, 'env>,
-    pipelines: &Pipelines<'env>,
+    chain: &Chain<Communicator<'env>>,
+    reduce_chain: &Chain<Communicator<'env>>,
     tag_counter: TagCounter,
     layout: Layout,
     me: usize,
@@ -758,7 +829,6 @@ fn submit<'env, T: TridiagScalar>(
     let Layout { n, band, ranks, .. } = layout;
     let cols = dist.cols.layout().1;
     let width = 2 * band;
-    let chain = &pipelines.full[0];
     let mut tags = TagBook::new(tag_counter);
     // A diagonal entry of a Hermitian matrix is real.
     let entry = |i: usize, j: usize| {
@@ -1056,7 +1126,7 @@ fn submit<'env, T: TridiagScalar>(
     if ranks > 1 {
         let (input, output) = (tridiagonal.clone(), tridiagonal.clone());
         f.comm(
-            &pipelines.full[1],
+            reduce_chain,
             Use::Exclusive,
             &[tridiagonal.write()],
             move |comm, ctx| comm.all_reduce(SystemOperation::sum(), ctx.read(&input).to_vec()),
