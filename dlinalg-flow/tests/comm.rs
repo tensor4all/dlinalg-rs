@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use threadteam::Exec;
 
 fn serial(value: bool) -> Options {
@@ -326,6 +326,40 @@ fn rejected_submissions() {
     });
 }
 
+#[test]
+fn caught_inline_gang_unwind_still_cancels_run() {
+    timed(10, || {
+        let panic = expect_panic(|| {
+            run(&mut Exec::serial(), Options::default(), |f| {
+                let _ = expect_panic(|| {
+                    f.gang(
+                        &[],
+                        |_| 1,
+                        |_| resume_unwind(Box::new("inline gang failed")),
+                    );
+                });
+                // A later failure cannot replace a failure that already cancelled the run.
+                resume_unwind(Box::new("submission failed later"));
+            });
+        });
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"inline gang failed"));
+    });
+}
+
+struct PanickingPoll;
+
+impl Pending for PanickingPoll {
+    fn poll(&mut self) -> Result<bool, Fatal> {
+        resume_unwind(Box::new("inline poll failed"))
+    }
+}
+
+impl Drop for PanickingPoll {
+    fn drop(&mut self) {
+        println!("inline pending dropped");
+    }
+}
+
 struct Broken;
 
 impl Pending for Broken {
@@ -438,21 +472,40 @@ const CHILD: &str = "DLINALG_FLOW_FATAL_CASE";
 #[test]
 fn with_several_ranks_a_failure_calls_on_fatal() {
     if let Ok(case) = std::env::var(CHILD) {
-        let failure = FAILURES[case.parse::<usize>().unwrap()];
-        fail(
-            failure,
-            Options {
-                multi_rank: true,
-                on_fatal: Some(report_and_exit),
-                ..Options::default()
-            },
-        );
+        let options = Options {
+            multi_rank: true,
+            on_fatal: Some(report_and_exit),
+            ..Options::default()
+        };
+        let case = case.parse::<usize>().unwrap();
+        if case == FAILURES.len() {
+            run(&mut Exec::serial(), options, |f| {
+                let chain = f.chain(());
+                let member_chain = chain.clone();
+                f.gang(
+                    &[chain.exclusive()],
+                    |_| 1,
+                    move |member| {
+                        let _ = member.comm(&member_chain, |_| Ok(PanickingPoll), |_| ());
+                    },
+                );
+            });
+        } else {
+            fail(FAILURES[case], options);
+        }
         std::process::exit(1);
     }
-    timed(30, || {
-        for (case, expected) in ["lost rank", "cannot start", "task failed", "member failed"]
-            .into_iter()
-            .enumerate()
+    // Leave time for the parent to kill and reap a child before the outer timeout.
+    timed(60, || {
+        for (case, expected) in [
+            "lost rank",
+            "cannot start",
+            "task failed",
+            "member failed",
+            "inline poll failed",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -465,19 +518,20 @@ fn with_several_ranks_a_failure_calls_on_fatal() {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
-            let mut waited = 0;
+            let deadline = Instant::now() + Duration::from_secs(10);
             while child.try_wait().unwrap().is_none() {
-                if waited == 1000 {
-                    child.kill().unwrap();
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    child.wait().unwrap();
                     panic!("case {case} did not end");
                 }
-                waited += 1;
                 sleep(Duration::from_millis(10));
             }
             let output = child.wait_with_output().unwrap();
             let text = String::from_utf8_lossy(&output.stdout);
             assert_eq!(output.status.code(), Some(42), "case {case}: {text}");
             assert!(text.contains(expected), "case {case}: {text}");
+            assert!(!text.contains("inline pending dropped"), "{text}");
         }
     });
 }

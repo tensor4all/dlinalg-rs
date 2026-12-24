@@ -5,13 +5,13 @@ use crate::{Options, Priority};
 use loom::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// Stack of a model thread, in words. loom's default (32 KiB) is too small for
+/// Stack of a model thread, in bytes. Loom's default (32 KiB) is too small for
 /// the unwinding paths of an unoptimised build on macOS arm64.
-const STACK_WORDS: usize = 1 << 16;
+const STACK_BYTES: usize = 1 << 16;
 
 fn spawn(body: impl FnOnce() + Send + 'static) -> loom::thread::JoinHandle<()> {
     loom::thread::Builder::new()
-        .stack_size(STACK_WORDS)
+        .stack_size(STACK_BYTES)
         .spawn(body)
         .unwrap()
 }
@@ -75,8 +75,9 @@ fn cancel_then_close_preserves_payload_and_wakes_worker() {
             spawn(move || scheduler.work(&Arc::new(())))
         };
         scheduler.cancel(Box::new(23u32));
-        scheduler.close();
+        // Closing also wakes workers; join first to test the cancellation wakeup.
         worker.join().unwrap();
+        scheduler.close();
         let scheduler = loom::sync::Arc::try_unwrap(scheduler).ok().unwrap();
         let panic = catch_unwind(AssertUnwindSafe(|| scheduler.finish(false))).unwrap_err();
         assert_eq!(panic.downcast_ref::<u32>(), Some(&23));

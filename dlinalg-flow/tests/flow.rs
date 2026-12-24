@@ -66,7 +66,8 @@ fn program(exec: &mut Exec<'_>, seed: u32, serial: bool) -> ([u32; TILES], dlina
                 let x = &data[(random >> 16) as usize % TILES];
                 let y = &data[(random >> 28) as usize % TILES];
                 let (input, output) = (x.clone(), y.clone());
-                match random % 4 {
+                // Low LCG bits cycle predictably, so use high bits for the task kind.
+                match (random >> 24) & 3 {
                     0 => plus(f, y, random),
                     1 => f.task(Priority::High, &[x.read(), y.write()], move |ctx| {
                         let value = *ctx.read(&input);
@@ -112,13 +113,15 @@ fn borrowed_seeded_programs_match_serial() {
     let pool = test_pool(5);
     for width in 2..=5 {
         let mut exec = Exec::new(&pool, width).unwrap();
-        for seed in [7, 0x9876_5432, 0xffff_fffb] {
+        for (seed, tasks, expansions) in [(7, 13, 6), (0x9876_5432, 19, 9), (0xffff_fffb, 12, 13)] {
             let (serial, serial_stats) = program(&mut exec, seed, true);
             let (parallel, stats) = program(&mut exec, seed, false);
             assert_eq!(parallel, serial);
-            assert_eq!(stats.tasks, 16);
-            assert_eq!(stats.expansions, 12);
-            assert_eq!(stats.tasks, serial_stats.tasks);
+            assert_eq!(
+                (serial_stats.tasks, serial_stats.expansions),
+                (tasks, expansions)
+            );
+            assert_eq!((stats.tasks, stats.expansions), (tasks, expansions));
             assert_eq!(stats.participants, width);
             assert!(!stats.team_refused);
             assert!((1..=3).contains(&stats.peak_outer));

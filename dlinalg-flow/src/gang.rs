@@ -5,6 +5,7 @@ use crate::graph::Id;
 use crate::scheduler::Scheduler;
 use crate::{Chain, Context, Data, Fatal, Pending};
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLockReadGuard, RwLockWriteGuard, mpsc};
 
@@ -251,15 +252,18 @@ impl<'env> Member<'_, 'env> {
                     Ok(pending) => pending,
                     Err(error) => scheduler.die(Box::new(error)),
                 };
-                loop {
-                    match pending.poll() {
-                        Ok(true) => return Ok(finish(pending)),
-                        Ok(false) => {
-                            others();
-                            std::thread::yield_now();
-                        }
-                        Err(error) => scheduler.die(Box::new(error)),
+                // Keep the operation alive until cancellation and fatal escalation.
+                let completed = catch_unwind(AssertUnwindSafe(|| {
+                    while !pending.poll()? {
+                        others();
+                        std::thread::yield_now();
                     }
+                    Ok::<(), Fatal>(())
+                }));
+                match completed {
+                    Ok(Ok(())) => Ok(finish(pending)),
+                    Ok(Err(error)) => scheduler.die(Box::new(error)),
+                    Err(panic) => scheduler.die(panic),
                 }
             }
         }

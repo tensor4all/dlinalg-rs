@@ -14,10 +14,10 @@ Measures wall-clock nanoseconds per empty `dlinalg-flow` task per mode on `evo2`
 - Each cell runs a fail-closed CPU-frequency and power check before and after
   measurement without modifying host settings, pins the batch shell to observer
   CPUs (`8-15`), and runs the binary through `srun --ntasks=1 --cpus-per-task=<N> --exact`
-  with an in-step `Cpus_allowed_list` check. `MIN_FREQ_KHZ` is the campaign's
-  minimum-frequency assumption (2,850,000 kHz for this profile). The recorder
-  logs it alongside pre/post `scaling_cur_freq` samples but does not enforce
-  the floor or measure frequency during the timed interval.
+  with an in-step `Cpus_allowed_list` check. `MIN_FREQ_KHZ` (2,850,000 kHz for
+  this profile) is metadata, not a pass/fail threshold. The recorder logs it
+  alongside the pre/post `scaling_cur_freq` samples. It does not sample
+  frequency during the timed interval.
 - Raw rows are copied back to `~/work/dlinalg-empty-task/` on `evo` only after
   the cell finishes (never stored under a worker slot directory).
 
