@@ -7,7 +7,14 @@
 
 use std::sync::{Mutex, RwLock};
 
-use colmat::{Accum, MatMut, MatRef, Par, linalg::matmul::matmul, traits::ComplexField};
+use colmat::{
+    Accum, MatMut, MatRef, Par,
+    linalg::matmul::matmul,
+    traits::{
+        ComplexField,
+        math_utils::{absmax, max, mul_real, real},
+    },
+};
 use dlinalg_flow::{Chain, Data, Flow, Options, Priority, Stats, Use, run};
 use mpi::collective::SystemOperation;
 use threadteam::Exec;
@@ -21,7 +28,7 @@ use crate::{
 /// Scalars supported by [`reduction_to_band`]: `f32`, `f64`, `c32` and `c64`.
 pub trait BandScalar:
     Scalar
-    + ComplexField
+    + ComplexField<Real: Scalar + PartialEq>
     + Send
     + Sync
     + std::ops::Add<Output = Self>
@@ -44,7 +51,9 @@ pub trait BandScalar:
     fn conjugated(self) -> Self;
     /// The value with its imaginary part removed.
     fn real_only(self) -> Self;
-    /// The Householder reflector of a column with head `x0` and squared norm
+    /// Divide by a real scale without squaring it or taking its reciprocal.
+    fn divide_by_scale(self, scale: Self::Real) -> Self;
+    /// The Householder reflector of a scaled column with head `x0` and squared norm
     /// `squares`: `(y, tau, alpha)`, where `y` replaces the head and `alpha`
     /// scales the tail. `None` for a zero column.
     fn reflector(x0: Self, squares: Self) -> Option<(Self, Self, Self)>;
@@ -62,6 +71,9 @@ macro_rules! real_scalar {
             }
             fn real_only(self) -> Self {
                 self
+            }
+            fn divide_by_scale(self, scale: Self) -> Self {
+                self / scale
             }
             fn reflector(x0: Self, squares: Self) -> Option<(Self, Self, Self)> {
                 if squares == 0.0 {
@@ -90,6 +102,9 @@ macro_rules! complex_scalar {
             fn real_only(self) -> Self {
                 <$t>::new(self.re, 0.0)
             }
+            fn divide_by_scale(self, scale: Self::Real) -> Self {
+                self / scale
+            }
             fn reflector(x0: Self, squares: Self) -> Option<(Self, Self, Self)> {
                 if squares.re == 0.0 {
                     return None;
@@ -101,12 +116,7 @@ macro_rules! complex_scalar {
                     -norm
                 };
                 let y = <$t>::new(y, 0.0);
-                // `1 / (x0 - y)`, scaled by the larger part: the squared
-                // modulus of `x0 - y` can overflow while `squares` is finite.
-                let d = x0 - y;
-                let scale = d.re.abs().max(d.im.abs());
-                let alpha = (d / scale).inv() / scale;
-                Some((y, (y - x0) / y.re, alpha))
+                Some((y, (y - x0) / y.re, (x0 - y).inv()))
             }
         }
     };
@@ -399,16 +409,41 @@ fn factor_panel<'env, T: BandScalar>(
             let mine = || (member.index()..windows.len()).step_by(member.width());
             for j in 0..k {
                 if member.index() == 0 {
+                    // Choose a common scale before squaring, so at least one
+                    // nonzero component has magnitude one after scaling.
+                    let zero = real(&T::ZERO);
+                    let mut scale = zero;
+                    for (p, window) in windows.iter().enumerate() {
+                        window.read(&member.read(&window.tile), |a| {
+                            for i in if has_head && p == 0 { j } else { 0 }..a.nrows() {
+                                scale = max(&scale, &absmax(&a[(i, j)]));
+                            }
+                        });
+                    }
+                    if col_ranks > 1 {
+                        let Ok(scales) = member.comm(
+                            &chain,
+                            move |comm| comm.all_reduce(SystemOperation::max(), vec![scale]),
+                            |request| request.into_buffer(),
+                        ) else {
+                            return;
+                        };
+                        scale = scales[0];
+                    }
+                    if scale == zero {
+                        scale = real(&T::ONE);
+                    }
                     let mut x0 = T::ZERO;
                     let mut squares = T::ZERO;
                     for (p, window) in windows.iter().enumerate() {
                         window.read(&member.read(&window.tile), |a| {
                             let head = has_head && p == 0;
                             if head {
-                                x0 = a[(j, j)];
+                                x0 = a[(j, j)].divide_by_scale(scale);
                             }
                             for i in if head { j } else { 0 }..a.nrows() {
-                                squares += a[(i, j)].conjugated() * a[(i, j)];
+                                let x = a[(i, j)].divide_by_scale(scale);
+                                squares += x.conjugated() * x;
                             }
                         });
                     }
@@ -421,10 +456,10 @@ fn factor_panel<'env, T: BandScalar>(
                             window.write(&mut member.write(&window.tile), |mut a| {
                                 let head = has_head && p == 0;
                                 if head {
-                                    a[(j, j)] = y;
+                                    a[(j, j)] = mul_real(&y, &scale);
                                 }
                                 for i in if head { j + 1 } else { 0 }..a.nrows() {
-                                    a[(i, j)] *= alpha;
+                                    a[(i, j)] = a[(i, j)].divide_by_scale(scale) * alpha;
                                 }
                             });
                         }

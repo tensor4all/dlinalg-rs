@@ -80,6 +80,8 @@ enum Input {
     /// A first column of large entries whose squared norm is still finite in
     /// single precision; zero elsewhere.
     Large,
+    /// Nonzero entries whose squares underflow in single precision.
+    Small,
 }
 
 /// Entry of the Hermitian input, from a fixed pseudo-random sequence.
@@ -90,13 +92,16 @@ fn entry<T: Element>(input: Input, case: Case, i: usize, j: usize) -> T {
         Input::ZeroColumns => [0, 3, 4].contains(&row) || [0, 3, 4].contains(&col),
         Input::Banded => row - col > case.band,
         Input::Diagonal => row != col,
-        Input::Large => col != 0 || row == 0,
+        Input::Large | Input::Small => col != 0 || row == 0,
     };
     if zero {
         return T::ZERO;
     }
     if input == Input::Large {
         return T::new(8e18, 0.0);
+    }
+    if input == Input::Small {
+        return T::new(1e-30, 0.0);
     }
     let value = |salt: u64| {
         let mut x = (row as u64 * 1009 + col as u64 + salt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -344,9 +349,11 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
         verify(world, grid, case, Input::Random, &output);
     }
     // One reflector with head and tail 8e18: the reciprocal must not overflow.
-    let large = case(3, 2, 2, 1, false);
-    let output = reduce::<T>(grid, &mut exec, false, large, Input::Large);
-    verify(world, grid, large, Input::Large, &output);
+    let extreme = case(3, 2, 2, 1, false);
+    for input in [Input::Large, Input::Small] {
+        let output = reduce::<T>(grid, &mut exec, false, extreme, input);
+        verify(world, grid, extreme, input, &output);
+    }
     if !thorough {
         return;
     }
