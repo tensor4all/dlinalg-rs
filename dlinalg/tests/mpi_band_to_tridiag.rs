@@ -452,7 +452,10 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, t
     // The result of the reduction to band form is accepted as it stands.
     let case = case((20, 4, 4, 2), 2, 4, false);
     // A dense input for it.
-    let dense = Case { band: case.n, ..case };
+    let dense = Case {
+        band: case.n,
+        ..case
+    };
     let dist = distribution(grid, case);
     let (rows, cols) = dist.local_shape();
     let ld = rows.max(1);

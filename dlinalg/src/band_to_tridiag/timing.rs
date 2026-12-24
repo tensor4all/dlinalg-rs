@@ -61,6 +61,7 @@ fn thread_per_sweep(n: usize, band: usize, threads: usize) -> Vec<f64> {
             scope.spawn(|| {
                 let mut reflector = Reflector::<f64>::new(band);
                 let mut work = Work::new(band);
+                let mut scratch = Vec::new();
                 loop {
                     let sweep = next.fetch_add(1, Ordering::Relaxed);
                     if sweep >= sweeps {
@@ -95,15 +96,41 @@ fn thread_per_sweep(n: usize, band: usize, threads: usize) -> Vec<f64> {
                         let block = j / band;
                         let at = (j - block * band) * width;
                         let mut first = blocks[block].lock().unwrap();
-                        let n1 = len.min((first.len() - at) / width);
-                        let mut second = (n1 < len).then(|| blocks[block + 1].lock().unwrap());
-                        let tail: &mut [f64] = match &mut second {
-                            Some(second) => &mut second[..(len - n1) * width],
-                            None => &mut [],
-                        };
-                        let head = &mut first[at..at + n1 * width];
-                        step(head, tail, n1, band, len, below, &mut reflector, &mut work);
-                        drop(second);
+                        // A copy is cheaper here than split kernels, since
+                        // almost every step lies across two of these blocks.
+                        if at + len * width <= first.len() {
+                            let window = &mut first[at..at + len * width];
+                            let tail = &mut [];
+                            step(
+                                window,
+                                tail,
+                                len,
+                                band,
+                                len,
+                                below,
+                                &mut reflector,
+                                &mut work,
+                            );
+                        } else {
+                            let mut second = blocks[block + 1].lock().unwrap();
+                            let split = first.len() - at;
+                            scratch.clear();
+                            scratch.extend_from_slice(&first[at..]);
+                            scratch.extend_from_slice(&second[..len * width - split]);
+                            let tail = &mut [];
+                            step(
+                                &mut scratch,
+                                tail,
+                                len,
+                                band,
+                                len,
+                                below,
+                                &mut reflector,
+                                &mut work,
+                            );
+                            first[at..].copy_from_slice(&scratch[..split]);
+                            second[..len * width - split].copy_from_slice(&scratch[split..]);
+                        }
                         drop(first);
                         done[sweep].store(k + 1, Ordering::Release);
                     }
@@ -191,10 +218,16 @@ fn speed_of_block_widths() {
             let chunk = factor * band;
             // The task graph run inline: its overhead without any contention.
             let (time, inline) = best(|| tasks(true, chunk, 1));
-            println!("  inline, block {factor:>2} x band     {:.3}", time.as_secs_f64());
+            println!(
+                "  inline, block {factor:>2} x band     {:.3}",
+                time.as_secs_f64()
+            );
             close(&inline, &reference);
             let (time, diagonal) = best(|| tasks(false, chunk, threads));
-            println!("  tasks, block {factor:>2} x band      {:.3}", time.as_secs_f64());
+            println!(
+                "  tasks, block {factor:>2} x band      {:.3}",
+                time.as_secs_f64()
+            );
             assert_eq!(diagonal, inline);
         }
     }

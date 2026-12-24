@@ -142,20 +142,8 @@ macro_rules! tridiag_scalar {
 }
 tridiag_scalar!(f32, f32, false, |x| (x, 0.0), |re, _| re);
 tridiag_scalar!(f64, f64, false, |x| (x, 0.0), |re, _| re);
-tridiag_scalar!(
-    colmat::c32,
-    f32,
-    true,
-    |x| (x.re, x.im),
-    colmat::c32::new
-);
-tridiag_scalar!(
-    colmat::c64,
-    f64,
-    true,
-    |x| (x.re, x.im),
-    colmat::c64::new
-);
+tridiag_scalar!(colmat::c32, f32, true, |x| (x.re, x.im), colmat::c32::new);
+tridiag_scalar!(colmat::c64, f64, true, |x| (x.re, x.im), colmat::c64::new);
 
 /// Block widths of [`band_to_tridiagonal`], in columns. `None` chooses a
 /// default. They change the speed, not the meaning of the result.
@@ -558,9 +546,10 @@ pub fn band_to_tridiagonal<T: TridiagScalar>(
     }
 }
 
-/// Task blocks of at least this many columns, and four steps each.
+/// The task block width which was fastest, or close to it, for band widths
+/// 16 to 128 (see section 7 of the design).
 fn default_chunk(band: usize) -> usize {
-    (4 * band).max(64)
+    (2 * band).max(256)
 }
 
 /// The program of this rank, a part of one program for all ranks.
@@ -713,8 +702,7 @@ fn submit<'env, T: TridiagScalar>(
             let next = block + 1;
             let reaches = layout.reaches_next(sweep, block);
             // The head of the next block visits this block's owner.
-            let visit =
-                (reaches && layout.head(next) > 0).then(|| (layout.owner(next), 3 * next));
+            let visit = (reaches && layout.head(next) > 0).then(|| (layout.owner(next), 3 * next));
             let onward = (block < layout.last_block(sweep) && layout.owner(next) != owner)
                 .then(|| layout.owner(next));
             let head_len = visit.map_or(0, |_| layout.head(next) * width);
@@ -781,9 +769,18 @@ fn submit<'env, T: TridiagScalar>(
                     send(f, chain, home, tag + 1, head, None, Clone::clone);
                 } else if me == home {
                     let head = blocks[next].head.as_ref().expect("own head");
-                    receive(f, chain, owner, tag + 1, head_len, head, None, |data, head| {
-                        *head = data;
-                    });
+                    receive(
+                        f,
+                        chain,
+                        owner,
+                        tag + 1,
+                        head_len,
+                        head,
+                        None,
+                        |data, head| {
+                            *head = data;
+                        },
+                    );
                 }
             }
             if let Some(to) = onward {

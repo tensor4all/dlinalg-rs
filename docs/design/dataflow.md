@@ -191,11 +191,22 @@ G1, G2, G3 and G5 are therefore necessary. **G4 is not needed** while G2 and G3 
 
 In DLA-Future, each sweep of the band to tridiagonal reduction is a long task that waits on a semaphore at every step until the previous sweep is far enough ahead. pika can suspend such a task. An operating-system thread would block a worker, violating A2.
 
-Proposal: divide the band into blocks of columns and each sweep into chunks. Chunk `j` of a sweep writes blocks `j` and `j + 1`, because a step crosses at most one block boundary if a block is at least as wide as the columns one step touches (about twice the band width). The access order then lets sweep `s + 1` follow sweep `s` at a distance of about two chunks. The sweep's own state is one more datum passed from chunk to chunk.
+Instead the band is divided into blocks of columns and each sweep into chunks. Chunk `j` of a sweep holds the steps whose first column lies in block `j`. A step writes `band` columns, so with blocks at least `band` wide the chunk writes block `j` and at most the first columns of block `j + 1`. The access order then lets sweep `s + 1` follow sweep `s` at a distance of about two chunks. The sweep's own state, its reflector, is one more datum passed from chunk to chunk.
 
-This needs no new task kind, and no shared mutable band. Its costs are more tasks, and kernels that must handle a step lying across two blocks; DLA-Future's distributed version already handles split blocks. The block width sets the balance between parallelism and overhead and must be measured.
+This needs no new task kind, and no shared mutable band. Its costs are more tasks, and kernels that must handle a step lying across two blocks, as DLA-Future's distributed version does.
 
-If this proves too slow, the fallback is a resumable task that returns to the queue until a counter reaches a value.
+Across ranks the blocks are dealt in groups. At a group boundary the first `band` columns of the next block (all of it, if it is narrower than two bands) are a datum of their own, which visits the previous rank for each chunk that needs it, and the reflector moves on to the next rank.
+
+Measured on one rank (`cargo test --release -p dlinalg --features mpi --lib -- --ignored --nocapture`): `f64`, order 8192, 8 threads, best of 3, on an i9-13900HX shared with other jobs, inside a container, without pinning or a performance governor. These are indications, not benchmarks. "One thread per sweep" is the semaphore scheme with a lock per `band` columns, its times ranging over several runs with the load of the host. The tasks used blocks of 256 columns, the fastest or close to it at each band width, which is the default.
+
+| Band | Sequential (s) | One thread per sweep (s) | Tasks (s) |
+|---:|---:|---:|---:|
+| 16 | 5.6 | 0.7–2.1 | 2.2 |
+| 32 | 5.6 | 1.5–1.6 | 2.2 |
+| 64 | 7.2 | 1.3–2.6 | 2.7 |
+| 128 | 10.8 | 3.2–4.4 | 3.1 |
+
+Two things limit the tasks. The lag of two chunks between sweeps bounds the speedup by about `n / (4 * block)`, which grows with the order. Blocks narrow enough to lift that bound make tasks so short that the executor dominates: at band width 16, blocks of 16 columns are several times slower than the sequential run. So the tasks are up to three times slower than the semaphore scheme at narrow bands and level with it at band width 128. This was judged acceptable for now. The fallback is a resumable task that returns to the queue until a counter reaches a value.
 
 ## 8. Memory safety
 
@@ -264,5 +275,5 @@ Gang-request timing was measured at `328a3f8` on evo2 (`EVO-X2`, `nproc=16`, max
 ## 13. Open questions
 
 1. Is losing one core acceptable with few cores per rank? If not, let the coordinator run short tasks as well. The rules of section 6 stay valid as long as it never runs a gang member and its tasks terminate.
-2. Does section 7 reach the speed of the semaphore version?
+2. Section 7 does not reach the speed of the semaphore version at narrow bands. Is a resumable task or a cheaper queue worth it there?
 3. How much does copying tiles for communication cost?
