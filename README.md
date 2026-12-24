@@ -1,5 +1,5 @@
 # dlinalg-rs
-Distributed dense linear algebra in Rust: tiled Cholesky and Hermitian eigensolvers over MPI and threadteam.
+Distributed dense linear algebra in Rust. This project is building tiled Cholesky and Hermitian eigensolvers over MPI and threadteam. The task executor and distributed matrix primitives are implemented; the solvers are planned.
 
 ## Origin
 

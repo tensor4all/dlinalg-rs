@@ -214,7 +214,9 @@ fn run_gang_inline<'env>(
             others: &others,
         },
     };
-    (gang.body)(&member);
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| (gang.body)(&member))) {
+        scheduler.die(panic);
+    }
     let mut state = scheduler.lock();
     state.graph.complete_job(id);
     state.stats.gangs += 1;

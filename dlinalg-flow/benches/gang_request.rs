@@ -104,13 +104,13 @@ impl Default for Config {
 }
 
 fn usage() -> &'static str {
-    "Usage: empty_task [OPTIONS]\n\
+    "Usage: gang_request --mode parallel --threads <N> [OPTIONS]\n\
      \n\
      Options:\n\
-       --mode <serial|parallel>              Execution mode (default: serial)\n\
-       --threads <N>                         Participant count (1 for serial, >=2 for parallel)\n\
-       --kind <normal|expand|nested-expand>  Empty task shape (default: normal)\n\
-       --tasks <K>                           Empty tasks per repeat (default: 100000)\n\
+       --mode parallel                       Required execution mode\n\
+       --threads <N>                         Participant count (>=2)\n\
+       --kind normal                         Only supported task kind (default: normal)\n\
+       --tasks <K>                           Gang requests per repeat (default: 100000)\n\
        --warmup <W>                          Untimed warmup runs before repeats (default: 1)\n\
        --repeats <R>                         Timed repeats (default: 5)\n\
        --seed <S>                            Deterministic u32 seed (default: 42)\n\
