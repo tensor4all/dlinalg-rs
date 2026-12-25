@@ -24,7 +24,9 @@ pub(super) struct Part<T> {
     roots: Vec<T>,
     /// Its factor of the squared weight of each local row.
     products: Vec<T>,
-    /// Its share of the squared norm of each column.
+    /// For each column a power of two near its largest local entry, or zero.
+    scales: Vec<T>,
+    /// The local share of the squared norm of each column divided by its scale.
     squares: Vec<T>,
 }
 
@@ -168,6 +170,8 @@ impl<'env, T: SolverReal> Body<'env, T> {
             part.products.resize(local_rows, T::ONE);
             part.squares.clear();
             part.squares.resize(width, T::ZERO);
+            part.scales.clear();
+            part.scales.resize(width, T::ZERO);
             let roots: Vec<(T, T)> = (first..first + width)
                 .map(|j| {
                     let root = plan.column_root[j];
@@ -233,14 +237,40 @@ impl<'env, T: SolverReal> Body<'env, T> {
             let weights = member.read(&self.reduced);
             for column in self.mine(member) {
                 let mut part = member.write(&column.part);
+                let Part {
+                    scales, squares, ..
+                } = &mut *part;
                 for ((tile, poles), &offset) in column.tiles.iter().zip(&poles).zip(&offsets) {
                     let tile = member.write(tile);
                     let mut tile = tile.try_write().expect("unlocked tile");
-                    for (j, square) in part.squares.iter_mut().enumerate() {
+                    for (j, largest) in scales.iter_mut().enumerate() {
                         for (i, &pole) in poles.iter().enumerate() {
                             if pole < plan.kept {
                                 let x = weights[offset + i] / tile[(i, j)];
                                 tile[(i, j)] = x;
+                                *largest = largest.max_value(x.magnitude());
+                            }
+                        }
+                    }
+                }
+                // Not as in DLA-Future: an entry can exceed the square root of
+                // the largest number, in f32 if a merge is small compared to
+                // the matrix. Scaling by powers of two does not round.
+                for scale in scales.iter_mut() {
+                    *scale = scale.power_of_two();
+                }
+                for (tile, poles) in column.tiles.iter().zip(&poles) {
+                    let tile = member.write(tile);
+                    let tile = tile.try_read().expect("unlocked tile");
+                    for (j, (&scale, square)) in scales.iter().zip(&mut *squares).enumerate() {
+                        if scale == T::ZERO {
+                            // Nothing here, or nothing that matters: the norm
+                            // of the whole column is not that small.
+                            continue;
+                        }
+                        for (i, &pole) in poles.iter().enumerate() {
+                            if pole < plan.kept {
+                                let x = tile[(i, j)] / scale;
                                 *square += x * x;
                             }
                         }
@@ -251,13 +281,27 @@ impl<'env, T: SolverReal> Body<'env, T> {
         member.barrier()?;
 
         if leader {
+            let mut local_scales = Vec::with_capacity(plan.local_kept);
             let mut squares = Vec::with_capacity(plan.local_kept);
             for column in &self.columns {
-                squares.extend_from_slice(&member.read(&column.part).squares);
+                let part = member.read(&column.part);
+                local_scales.extend_from_slice(&part.scales);
+                squares.extend_from_slice(&part.squares);
+            }
+            // Bring the shares of all ranks to the largest scale of the column.
+            let scales = self.all_reduce(
+                member,
+                &self.col,
+                SystemOperation::max,
+                local_scales.clone(),
+            )?;
+            for ((square, local), &scale) in squares.iter_mut().zip(local_scales).zip(&scales) {
+                let ratio = local / scale;
+                *square = *square * ratio * ratio;
             }
             let mut norms = self.all_reduce(member, &self.col, SystemOperation::sum, squares)?;
-            for x in &mut norms {
-                *x = T::ONE / x.root();
+            for (x, scale) in norms.iter_mut().zip(scales) {
+                *x = T::ONE / x.root() / scale;
             }
             *member.write(&self.reduced) = norms;
         }

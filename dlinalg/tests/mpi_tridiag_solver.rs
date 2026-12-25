@@ -68,6 +68,32 @@ enum Problem {
     TinyLaplacian,
     /// Random blocks of very different size, coupled weakly.
     Graded,
+    /// For `n = 6`, tiles of two and `f32`: a merge far smaller than the matrix,
+    /// in which a pole next to the lowest one absorbs almost the whole weight.
+    /// The eigenvectors have components above `2^64` before normalization.
+    Absorbed,
+    /// The same with four poles at equal distances.
+    AbsorbedEven,
+}
+
+/// Diagonal and off-diagonal entries of the matrix with eigenvalues `low` and
+/// `high` whose eigenvectors have the entries `s` and `sqrt(1 - s^2)` in the
+/// first row.
+fn two_by_two(low: f64, high: f64, s: f64) -> ([f64; 2], f64) {
+    let (s2, c2) = (s * s, 1.0 - s * s);
+    let diagonal = [low * s2 + high * c2, low * c2 + high * s2];
+    (diagonal, (high - low) * s * c2.sqrt())
+}
+
+/// A merge of two tiles with the given eigenvalues, cut rows
+/// `[s, sqrt(1 - s^2)]` and coupling, next to an uncoupled unit tile which
+/// keeps the solver from scaling the merge up.
+fn small_merge(upper: [f64; 2], lower: [f64; 2], s: f64, cut: f64) -> (Vec<f64>, Vec<f64>) {
+    let ([a1, a0], a) = two_by_two(upper[0], upper[1], s);
+    let ([b0, b1], b) = two_by_two(lower[0], lower[1], s);
+    // Cuppen's decomposition subtracts the coupling again.
+    let d = vec![a0, a1 + cut, b0 + cut, b1, 1.0, 1.0];
+    (d, vec![a, cut, b, 0.0, 0.0])
 }
 
 impl Problem {
@@ -85,6 +111,18 @@ impl Problem {
 
     /// Diagonal and off-diagonal entries.
     fn matrix(self, n: usize, eps: f64, range: (i32, i32)) -> (Vec<f64>, Vec<f64>) {
+        let two = |power: i32| 2_f64.powi(power);
+        match self {
+            Self::Absorbed => {
+                let (r, g) = (two(-64), two(-82));
+                return small_merge([0.0, 2.0 * g], [g, r], two(-19), r / 2.0);
+            }
+            Self::AbsorbedEven => {
+                let u = 3.0 * two(-84);
+                return small_merge([0.0, 2.0 * u], [u, 3.0 * u], two(-17), two(-66));
+            }
+            _ => {}
+        }
         let scale = match self {
             Self::Tiny | Self::TinyLaplacian => 10_f64.powi(range.0),
             Self::Huge => 10_f64.powi(range.1),
@@ -98,6 +136,7 @@ impl Problem {
             Self::Uncoupled => 1.0,
             Self::Laplacian | Self::TinyLaplacian => scale * 2.0,
             Self::Graded => grade(i) * random(i, 1),
+            Self::Absorbed | Self::AbsorbedEven => unreachable!(),
         };
         let e = |i: usize| match self {
             Self::Random | Self::Tiny | Self::Huge => scale * random(i, 2),
@@ -107,6 +146,7 @@ impl Problem {
             Self::Split => random(i, 2),
             Self::Laplacian | Self::TinyLaplacian => -scale,
             Self::Graded => grade(i + 1) * random(i, 2),
+            Self::Absorbed | Self::AbsorbedEven => unreachable!(),
         };
         ((0..n).map(d).collect(), (1..n).map(|i| e(i - 1)).collect())
     }
@@ -299,7 +339,23 @@ fn solve<T: Element>(grid: &Grid<'_>, pool: &Pool, problem: Problem, n: usize, l
         let q = gather(dist, &local);
         if n > 0 {
             let wide = |x: &[T::Float]| x.iter().map(|&x| T::wide_float(x)).collect::<Vec<_>>();
-            check(problem, &wide(&d), &wide(&e), &values, &q, T::EPS, &what);
+            let (d, e) = (wide(&d), wide(&e));
+            check(problem, &d, &e, &values, &q, T::EPS, &what);
+            if matches!(problem, Problem::Absorbed | Problem::AbsorbedEven) {
+                // The small block has the lowest eigenvalues. Its residual would
+                // go unnoticed next to the unit tile, so check it by itself.
+                let block: Vec<_> = (0..16).map(|k| q[k % 4 + k / 4 * n]).collect();
+                let what = format!("{what}: small block");
+                check(
+                    problem,
+                    &d[..4],
+                    &e[..3],
+                    &values[..4],
+                    &block,
+                    T::EPS,
+                    &what,
+                );
+            }
         }
     }
 }
@@ -336,6 +392,19 @@ fn thorough<T: Element>(grid: &Grid<'_>, pool: &Pool) {
         if n > 3 {
             solve::<T>(grid, pool, Problem::Split, n, layout);
         }
+    }
+}
+
+/// Merges whose unnormalized eigenvectors have squares beyond the range of `f32`.
+fn absorbed<T: Element>(grid: &Grid<'_>, pool: &Pool) {
+    let layout = Layout {
+        tile: 2,
+        block: 2,
+        offset: 0,
+        source: last(grid),
+    };
+    for problem in [Problem::Absorbed, Problem::AbsorbedEven] {
+        solve::<T>(grid, pool, problem, 6, layout);
     }
 }
 
@@ -381,6 +450,8 @@ fn main() {
         .unwrap();
     thorough::<f64>(&grid, &pool);
     brief::<f32>(&grid, &pool, &Problem::ALL);
+    absorbed::<f32>(&grid, &pool);
     brief::<Complex32>(&grid, &pool, &[Problem::Wilkinson]);
+    absorbed::<Complex32>(&grid, &pool);
     brief::<Complex64>(&grid, &pool, &[Problem::Random]);
 }

@@ -79,6 +79,9 @@ pub trait SolverReal: Real + RealField {
     fn with_sign(self, other: Self) -> Self;
     /// The nearest value in `[low, high]`.
     fn clamped(self, low: Self, high: Self) -> Self;
+    /// The largest power of two not above the magnitude of a normal number.
+    /// Zero for zero and subnormal numbers.
+    fn power_of_two(self) -> Self;
 }
 
 macro_rules! solver_real {
@@ -104,6 +107,10 @@ macro_rules! solver_real {
             }
             fn clamped(self, low: Self, high: Self) -> Self {
                 self.clamp(low, high)
+            }
+            fn power_of_two(self) -> Self {
+                // Only the exponent, which is all ones for infinity.
+                $t::from_bits(self.to_bits() & $t::INFINITY.to_bits())
             }
         }
     };

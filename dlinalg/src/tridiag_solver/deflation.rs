@@ -102,8 +102,10 @@ impl<T: SolverReal> Plan<T> {
         // LAPACK 3.10 dlaed2 compares with the largest entry of z, which is
         // about one. Using rho instead keeps the criterion relative to the size
         // of this problem, which may be a small part of the matrix. The floor
-        // is negligible in a matrix scaled to norm one; below it, the squares
-        // in the norms of the eigenvectors could overflow.
+        // is negligible in a matrix scaled to norm one; it keeps the distances
+        // of the roots to the poles, by which the weights are divided, away
+        // from underflow. Squares of the quotients can still overflow, so the
+        // norms of the eigenvectors are computed with scaling.
         let largest = |x: &[T]| x.iter().fold(T::ZERO, |m, x| m.max_value(x.magnitude()));
         let tolerance = T::EIGHT_EPSILON * largest(&d).max_value(rho).max_value(T::SCALE_DOWN);
         let mut kinds = vec![Kind::Upper; n];
