@@ -14,7 +14,7 @@ use colmat::{ColRef, linalg::evd::secular::secular_root};
 use dlinalg_flow::{Cancelled, Chain, Data, Flow, Member};
 use mpi::collective::SystemOperation;
 
-use super::{Layout, Merge, Solver, SolverReal, block, deflation::System};
+use super::{Layout, Merge, Solver, SolverReal, block};
 use crate::{mpi::Communicator, tile_tasks::Handle};
 
 /// What the gang computes for one local tile column.
@@ -176,7 +176,8 @@ impl<'env, T: SolverReal> Body<'env, T> {
                 })
                 .collect();
             part.roots.clear();
-            part.roots.extend(roots.iter().map(|&(shift, mu)| shift + mu));
+            part.roots
+                .extend(roots.iter().map(|&(shift, mu)| shift + mu));
             for ((tile, poles), &offset) in column.tiles.iter().zip(&poles).zip(&offsets) {
                 let tile = member.write(tile);
                 let mut tile = tile.try_write().expect("unlocked tile");

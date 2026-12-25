@@ -33,7 +33,8 @@ mod rank_one;
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 use colmat::{
-    DiagMut, DiagRef, MatMut, Par, ParShape,
+    MatMut, Par, ParShape,
+    diag::{DiagMut, DiagRef},
     dyn_stack::{MemBuffer, MemStack},
     linalg::evd::{
         ComputeEigenvectors, tridiagonal_self_adjoint_evd, tridiagonal_self_adjoint_evd_scratch,
@@ -46,7 +47,7 @@ use threadteam::Exec;
 use crate::{
     Distribution, Matrix, MatrixMut, Real, TridiagScalar,
     mpi::{Communicator, Grid},
-    tile_tasks::{Handle, assert_on_grid, assert_square, local_sizes, update1},
+    tile_tasks::{Handle, assert_on_grid, assert_square, local_sizes},
 };
 use deflation::{Plan, System};
 use rank_one::Part;
@@ -270,15 +271,14 @@ fn block<'a, 'env, T>(
         .flat_map(move |j| rows.clone().map(move |i| &matrix[layout.at(i, j)]))
 }
 
-/// A node of the tree: its tiles, its depth, and the split unless it is a leaf.
+/// An inner node of the tree: a merge of `tiles` split at the tile `split`.
 struct Node {
     tiles: Range<usize>,
+    split: usize,
     depth: usize,
-    split: Option<usize>,
 }
 
-/// The inner nodes below and including `tiles`, children before parents, and
-/// deeper levels first.
+/// The merges for a number of tiles, deeper levels first.
 fn merge_tree(tiles: usize) -> Vec<Node> {
     fn visit(tiles: Range<usize>, depth: usize, nodes: &mut Vec<Node>) {
         if tiles.len() < 2 {
@@ -289,8 +289,8 @@ fn merge_tree(tiles: usize) -> Vec<Node> {
         visit(split..tiles.end, depth + 1, nodes);
         nodes.push(Node {
             tiles,
+            split,
             depth,
-            split: Some(split),
         });
     }
     let mut nodes = Vec::new();
@@ -384,8 +384,7 @@ pub fn tridiagonal_eigen<T: EigenvectorScalar>(
     let output = &mut eigenvalues;
     let options = grid.flow_options(options);
     let stats = run(exec, options, move |f| {
-        let [e0, e1, e2] =
-            tiles.map(|x| x.into_iter().map(|x| f.register(x)).collect::<Vec<_>>());
+        let [e0, e1, e2] = tiles.map(|x| x.into_iter().map(|x| f.register(x)).collect::<Vec<_>>());
         let converted: Vec<_> = converted.into_iter().map(|x| f.register(x)).collect();
         let result = e2.clone();
         let system = submit(f, grid, layout, d, e, [e0, e1, e2]);
@@ -402,11 +401,8 @@ pub fn tridiagonal_eigen<T: EigenvectorScalar>(
 fn scale_of<T: SolverReal>(entries: impl Iterator<Item = T>) -> T {
     let mut largest = T::ZERO;
     for x in entries {
-        // Also false for NaN.
-        assert!(
-            x.magnitude() <= T::max_positive_impl(),
-            "matrix entries must be finite"
-        );
+        // The difference is NaN for infinities and NaN.
+        assert!(x - x == T::ZERO, "matrix entries must be finite");
         largest = largest.max_value(x.magnitude());
     }
     let mut scale = T::ONE;
@@ -512,7 +508,6 @@ fn submit<'env, T: SolverReal>(
             0
         };
         depth = Some(node.depth);
-        let split = node.split.expect("inner node");
         let first = |k: usize| rows.tile_range(k).expect("tile in range").start;
         let elements =
             first(node.tiles.start)..rows.tile_range(node.tiles.end - 1).expect("tile").end;
@@ -522,17 +517,17 @@ fn submit<'env, T: SolverReal>(
         let merge = Rc::new(Merge {
             slot,
             elements,
-            split: first(split),
+            split: first(node.split),
             local_rows: local(rows),
             local_cols: local(cols),
             upper: systems[node.tiles.start].clone(),
-            lower: systems[split].clone(),
+            lower: systems[node.split].clone(),
             system: f.register(System::default()),
             z: node.tiles.clone().map(|_| f.register(Vec::new())).collect(),
             plan: f.register(Plan::default()),
             tiles: node.tiles.clone(),
         });
-        solver.plan_merge(f, &merge, split, e[merge.split - 1]);
+        solver.plan_merge(f, &merge, node.split, e[merge.split - 1]);
         solver.rotate_columns(f, &merge);
         solver.arrange_columns(f, &merge);
         solver.solve_rank_one(f, &merge);

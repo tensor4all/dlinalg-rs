@@ -76,9 +76,7 @@ fn apply<T: SolverReal>(
             rotate(column(x), column(y), c, s);
         }
         Partner::Local(y) => {
-            let [a, b] = tiles
-                .get_disjoint_mut([x.0, y.0])
-                .expect("different tiles");
+            let [a, b] = tiles.get_disjoint_mut([x.0, y.0]).expect("different tiles");
             let (x, y) = (a.as_mut().col_mut(x.1), b.as_mut().col_mut(y.1));
             rotate(column(x), column(y), c, s);
         }
@@ -93,7 +91,10 @@ impl<'env, T: SolverReal> Solver<'env, T> {
         i: usize,
         tiles: &[usize],
     ) -> Vec<Handle<'env, T>> {
-        tiles.iter().map(|&j| matrix[self.layout.at(i, j)].clone()).collect()
+        tiles
+            .iter()
+            .map(|&j| matrix[self.layout.at(i, j)].clone())
+            .collect()
     }
 
     /// Copy columns of tile row `i` to a message, and send it to column rank `to`.
@@ -203,7 +204,9 @@ impl<'env, T: SolverReal> Solver<'env, T> {
     pub(super) fn rotate_columns(self: &Rc<Self>, f: &mut Flow<'_, 'env>, merge: &Rc<Merge<T>>) {
         let rows = merge.local_rows.clone();
         let slot = &self.slots[merge.slot];
-        let mut scope: Vec<_> = block(&self.layout, &self.e0, merge).map(Data::write).collect();
+        let mut scope: Vec<_> = block(&self.layout, &self.e0, merge)
+            .map(Data::write)
+            .collect();
         for buffers in slot.outgoing.iter().chain(&slot.incoming) {
             scope.extend(buffers[rows.clone()].iter().map(Data::write));
         }
@@ -223,7 +226,8 @@ impl<'env, T: SolverReal> Solver<'env, T> {
         let mut rotations = Vec::new();
         for rotation in &plan.rotations {
             let [x, y] = [rotation.x, rotation.y].map(|j| merge.elements.start + j);
-            let [home, away] = [x, y].map(|j| self.layout.dist.cols.element_owner(j).expect("owner"));
+            let [home, away] =
+                [x, y].map(|j| self.layout.dist.cols.element_owner(j).expect("owner"));
             if home == me {
                 let y = if away == me {
                     Partner::Local(self.layout.position(y))
@@ -337,7 +341,10 @@ impl<'env, T: SolverReal> Solver<'env, T> {
                         let (tile, inside) = layout.position(from);
                         let input = ctx.read(&inputs[tile - first]);
                         let input = input.try_read().expect("unlocked tile");
-                        output.as_mut().col_mut(to).copy_from(input.as_ref().col(inside));
+                        output
+                            .as_mut()
+                            .col_mut(to)
+                            .copy_from(input.as_ref().col(inside));
                     }
                 });
             }
