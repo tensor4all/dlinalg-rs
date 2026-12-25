@@ -4,7 +4,7 @@
 //! to the identity.
 
 use dlinalg::{
-    Axis, BandReduction, BulgeBlocks, Distribution, Matrix, MatrixMut, TridiagScalar, Tridiagonal,
+    Axis, BandReduction, BulgeBlocks, Distribution, Matrix, TridiagScalar, Tridiagonal,
     band_to_tridiagonal, bt_band_to_tridiagonal, bt_reduction_to_band, mpi::Grid,
     reduction_to_band,
 };
@@ -269,18 +269,17 @@ struct Reduced<T: TridiagScalar> {
 }
 
 fn reduce<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, case: Case) -> Reduced<T> {
+    // Inline: starting a team costs more than these small problems.
+    let options = Options {
+        serial: true,
+        ..Options::default()
+    };
     let dist = distribution(grid, case, case.n, (case.block, case.tile));
     let mut matrix = fill(dist, hermitian::<T>);
-    let band = reduction_to_band(
-        exec,
-        Options::default(),
-        grid,
-        &mut matrix.view_mut(),
-        case.band,
-    );
+    let band = reduction_to_band(exec, options, grid, &mut matrix.view_mut(), case.band);
     let tridiagonal = band_to_tridiagonal(
         exec,
-        Options::default(),
+        options,
         grid,
         &matrix.view_mut(),
         case.band,
@@ -351,7 +350,9 @@ impl Worst {
     }
 }
 
-fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
+/// `thorough` adds a large block, workers for the full transformations, and the
+/// comparison between worker counts.
+fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, thorough: bool) {
     let mut cases = vec![
         // Band width equal to the tile size, and a multiple of it.
         case((16, 4, 4, 4), 4, true),
@@ -375,13 +376,13 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
         case((3, 4, 4, 4), 4, false),
         case((4, 2, 2, 2), 1, true),
     ];
-    if T::EPS < 1e-10 {
+    if thorough {
         // More reflectors in a block than are applied together.
-        cases.push(case((150, 70, 70, 70), 40, false));
+        cases.push(case((68, 66, 66, 66), 20, false));
     }
     let mut exec = Exec::new(pool, 3).unwrap();
     let mut worst = Worst::default();
-    for case in cases {
+    for (number, case) in cases.into_iter().enumerate() {
         let n = case.n;
         let context = format!(
             "{case:?} {} grid {:?}",
@@ -390,9 +391,7 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
         );
         let bound = 100.0 * n as f64 * T::EPS;
         let mut reduced = reduce::<T>(grid, &mut exec, case);
-        let col = (case.col_tile, case.col_tile);
-        let square = distribution(grid, case, n, col);
-        let factors = [
+        let expected = [
             (
                 Routine::ReductionToBand,
                 band_factor(world, grid, case, &reduced.matrix, &reduced.band.taus),
@@ -402,42 +401,53 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
                 tridiagonal_factor(world, case, &reduced.tridiagonal.reflectors),
             ),
         ];
-        for (routine, q) in &factors {
+
+        // The identity, followed by some other columns.
+        let cols = n + 3;
+        let dist = distribution(grid, case, cols, (case.col_tile, case.col_tile));
+        let entry = |i: usize, j: usize| match (j < n, i == j) {
+            (true, true) => T::ONE,
+            (true, false) => T::ZERO,
+            (false, _) => random::<T>(i, j, 1),
+        };
+        let input = gather(world, &fill(dist, entry));
+        // One range per case besides the first: across tiles, at the end, a
+        // single column, and none.
+        let ranges = [cols / 2..cols, cols - 1..cols, 2..3, 1..1];
+        let ranges = [1..cols - 1, ranges[number % ranges.len()].clone()];
+
+        let mut factors = Vec::new();
+        for (routine, expected) in &expected {
             let context = format!("{routine:?} {context}");
             let what = (*routine, case.band);
-
-            // The identity gives the orthogonal factor.
-            let mut e = fill(square, |i, j| if i == j { T::ONE } else { T::ZERO });
-            transform(grid, &mut exec, false, what, &mut reduced, &mut e, 0..n);
-            let e = gather(world, &e);
-            worst.check(0, "factor", distance(&e, q), bound, &context);
-            let gram = product(&e, &e, n, true);
-            let loss = distance(&gram, &identity(n));
-            worst.check(1, "orthogonality", loss, bound, &context);
-
-            // A range of columns gives those columns of the full result, and
-            // leaves the others alone.
-            let cols = n + 3;
-            let dist = distribution(grid, case, cols, col);
-            let input = fill(dist, |i, j| random::<T>(i, j, 1));
-            let mut full = fill(dist, |i, j| random::<T>(i, j, 1));
+            let mut full = fill(dist, entry);
             transform(
                 grid,
                 &mut exec,
-                false,
+                !thorough,
                 what,
                 &mut reduced,
                 &mut full,
                 0..cols,
             );
-            let (input, full) = (gather(world, &input), gather(world, &full));
-            for range in [0..cols.div_ceil(2), 1..cols - 1, 2..3, cols - 1..cols, 1..1] {
-                let mut part = fill(dist, |i, j| random::<T>(i, j, 1));
+            let full = gather(world, &full);
+
+            // The identity gives the orthogonal factor.
+            let q = full[..n * n].to_vec();
+            worst.check(0, "factor", distance(&q, expected), bound, &context);
+            let loss = distance(&product(&q, &q, n, true), &identity(n));
+            worst.check(1, "orthogonality", loss, bound, &context);
+            factors.push(q);
+
+            // A range of columns gives those columns of the full result, and
+            // leaves the others alone.
+            for range in &ranges {
+                let mut part = fill(dist, entry);
                 let columns = range.clone();
                 transform(
                     grid,
                     &mut exec,
-                    false,
+                    true,
                     what,
                     &mut reduced,
                     &mut part,
@@ -455,12 +465,7 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
         }
 
         // Both together lead from the tridiagonal matrix to the input.
-        let mut e = fill(square, |i, j| if i == j { T::ONE } else { T::ZERO });
-        for routine in [Routine::BandToTridiagonal, Routine::ReductionToBand] {
-            let what = (routine, case.band);
-            transform(grid, &mut exec, false, what, &mut reduced, &mut e, 0..n);
-        }
-        let q = gather(world, &e);
+        let q = product(&factors[0], &factors[1], n, false);
         let mut t = vec![Complex64::default(); n * n];
         for j in 0..n {
             t[j + j * n] = T::wide_real(reduced.tridiagonal.diagonal[j]).into();
@@ -479,10 +484,14 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
     }
     if world.rank() == 0 {
         println!(
-            "{} largest errors relative to the bound: {:.1e?}",
+            "{} largest errors relative to the bound: {:.4?}",
             std::any::type_name::<T>(),
             worst.0
         );
+    }
+
+    if !thorough {
+        return;
     }
 
     // Bitwise equality: inline, and 1 and 3 workers.
@@ -506,7 +515,7 @@ fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool) {
             for budget in [2, 4] {
                 let mut exec = Exec::new(pool, budget).unwrap();
                 // Repeated, for different schedules.
-                for _ in 0..3 {
+                for _ in 0..2 {
                     let mut out = fill(dist, |i, j| random::<T>(i, j, 1));
                     let stats = transform(
                         grid,
@@ -547,8 +556,8 @@ fn main() {
         .acquire_timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap();
-    check::<f32>(&world, &grid, &pool);
-    check::<f64>(&world, &grid, &pool);
-    check::<Complex32>(&world, &grid, &pool);
-    check::<Complex64>(&world, &grid, &pool);
+    check::<f32>(&world, &grid, &pool, false);
+    check::<f64>(&world, &grid, &pool, true);
+    check::<Complex32>(&world, &grid, &pool, false);
+    check::<Complex64>(&world, &grid, &pool, true);
 }

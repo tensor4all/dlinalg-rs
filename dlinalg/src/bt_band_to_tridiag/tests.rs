@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use colmat::{MatMut, c64};
 
 use super::{blocks, kernels, parts, steps, sweeps};
-use crate::BandScalar;
 
 /// Every reflector lies in one block, and blocks which share rows are applied
 /// in the reverse order of `Q = H_{0,0} H_{0,1} .. H_{1,0} ..`.
@@ -15,7 +14,8 @@ fn blocks_cover_the_reflectors_in_order() {
                 // Reflectors in order of application.
                 let mut applied: Vec<(usize, usize)> = Vec::new();
                 for (_, block) in blocks(n, band, complex) {
-                    for sweep in (block.group * band..).take(block.k).rev() {
+                    let first = block.group * band;
+                    for sweep in (first..first + block.k).rev() {
                         applied.push((sweep, block.step));
                     }
                 }
