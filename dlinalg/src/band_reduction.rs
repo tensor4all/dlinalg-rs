@@ -210,11 +210,13 @@ impl<'env, T: BandScalar> Window<'env, T> {
 /// of workers on the same process grid, given an MPI library whose reductions
 /// are repeatable.
 ///
-/// Panel columns are scaled by their maximum component magnitude
-/// (`max(|re|, |im|)`) before summing squares and forming each reflector,
-/// avoiding intermediate overflow and underflow whenever the column norm fits
-/// in the scalar type. As in DLA-Future, an already banded input stays banded
-/// and within the error bound, but signs may flip.
+/// Each reflector is formed from the sum of squares of the column entries
+/// divided by the column's largest absolute real or imaginary component.
+/// This prevents overflow from squaring large entries and keeps the sum from
+/// underflowing to zero for a finite nonzero column, though individual small
+/// terms can still underflow. The rescaled norm can overflow if it is out of
+/// range. As in DLA-Future, an already banded input stays banded and within
+/// the error bound, but signs may flip.
 ///
 /// MPI errors end the job, as configured by [`Grid::flow_options`], which is
 /// applied to `options`.
