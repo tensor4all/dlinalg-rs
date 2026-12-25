@@ -52,7 +52,10 @@ pub(crate) fn t_factor<'env, T, R>(
                 let (tile, rows) = &tiles[p];
                 let tile = member.read(tile);
                 let taus = member.read(&factors);
-                *parts[p].lock().unwrap() = partial_sum(&tile, *rows, &(*taus).as_ref()[..k]);
+                *parts[p].lock().unwrap() = {
+                    let v = MatRef::from_column_major_slice(&tile, *rows, k);
+                    partial_sum(v, &(*taus).as_ref()[..k])
+                };
             }
             if member.barrier().is_err() || member.index() != 0 {
                 return;
@@ -80,9 +83,8 @@ pub(crate) fn t_factor<'env, T, R>(
 }
 
 /// `T(0:j, j) = -tau(j) V(:, 0:j)^H V(:, j)` for the rows of one tile.
-fn partial_sum<T: BandScalar>(v: &[T], rows: usize, taus: &[T]) -> Vec<T> {
-    let k = taus.len();
-    let v = MatRef::from_column_major_slice(v, rows, k);
+pub(crate) fn partial_sum<T: BandScalar>(v: MatRef<'_, T>, taus: &[T]) -> Vec<T> {
+    let (rows, k) = (v.nrows(), taus.len());
     let mut t = vec![T::ZERO; k * k];
     let mut out = MatMut::from_column_major_slice_mut(&mut t, k, k);
     for (j, &tau) in taus.iter().enumerate().skip(1) {
@@ -99,7 +101,7 @@ fn partial_sum<T: BandScalar>(v: &[T], rows: usize, taus: &[T]) -> Vec<T> {
 }
 
 /// Set the diagonal and apply `T(0:j, j) = T(0:j, 0:j) T(0:j, j)` column by column.
-fn complete<T: BandScalar>(t: &mut [T], taus: &[T]) {
+pub(crate) fn complete<T: BandScalar>(t: &mut [T], taus: &[T]) {
     let k = taus.len();
     for (j, &tau) in taus.iter().enumerate() {
         t[j + j * k] = tau;

@@ -111,6 +111,13 @@ impl<'a, T> MatrixMut<'a, T> {
         }
     }
 
+    /// The same view with its rows cut into tiles of size `tile`.
+    #[cfg(feature = "mpi")]
+    pub(crate) fn with_row_tiles(mut self, tile: usize) -> Self {
+        self.distribution.rows = self.distribution.rows.retiled(tile);
+        self
+    }
+
     /// Split into disjoint local tiles, in tile-column-major order. The index
     /// of local tile `(r, c)` is `r + c * distribution.rows.local_tiles()`.
     pub fn into_tiles(self) -> Vec<Tile<'a, T>> {
