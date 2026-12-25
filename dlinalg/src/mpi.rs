@@ -4,7 +4,7 @@
 // Grid adapted from DLA-Future include/dlaf/communication/communicator_grid.h at 09fe442.
 //! Coordinator-only MPI communicators and owned nonblocking requests.
 
-use std::{ffi::c_void, marker::PhantomData, ptr, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, marker::PhantomData, ptr, rc::Rc};
 
 use dlinalg_flow::{Chain, Fatal, Flow, Options, Pending};
 use mpi::{
@@ -51,6 +51,39 @@ fn is_main_thread() -> Result<bool, Fatal> {
     Ok(main != 0)
 }
 
+/// Which communicator of the grid a duplicate was made from.
+#[derive(Clone, Copy)]
+enum Direction {
+    Row,
+    Col,
+    Full,
+}
+
+/// Duplicates kept for reuse, because `MPI_Comm_dup` synchronizes its members
+/// several times and would dominate small problems.
+///
+/// Duplicates are numbered per direction in the order of the collective calls
+/// that made them, so a number means the same communicator on every rank. The
+/// ranks may return them at different times; [`Grid::lease`] reuses only those
+/// which every rank has returned.
+#[derive(Default)]
+struct Cache {
+    made: [usize; 3],
+    idle: [BTreeMap<usize, SimpleCommunicator>; 3],
+}
+
+impl Cache {
+    /// Duplicates numbered from here on are freed instead of kept.
+    const LIMIT: usize = u64::BITS as usize;
+
+    /// Bit `i` is set if duplicate `i` is idle on this rank.
+    fn mask(&self, direction: Direction) -> u64 {
+        self.idle[direction as usize]
+            .keys()
+            .fold(0, |mask, &number| mask | 1 << number)
+    }
+}
+
 /// A row-major process grid spanning `MPI_COMM_WORLD`.
 pub struct Grid<'mpi> {
     universe: &'mpi Universe,
@@ -60,7 +93,7 @@ pub struct Grid<'mpi> {
     shape: (i32, i32),
     coords: (i32, i32),
     tag_ub: i32,
-    _local: PhantomData<Rc<()>>,
+    cache: Rc<RefCell<Cache>>,
 }
 
 /// Independently ordered MPI chains, with a separate communicator per pipeline.
@@ -124,7 +157,7 @@ impl<'mpi> Grid<'mpi> {
             shape: (rows, cols),
             coords: (r, c),
             tag_ub,
-            _local: PhantomData,
+            cache: Rc::default(),
         })
     }
 
@@ -178,7 +211,7 @@ impl<'mpi> Grid<'mpi> {
     fn duplicate_with_errors_return<const N: usize>(
         &self,
         bases: [&SimpleCommunicator; N],
-        count: usize,
+        counts: [usize; N],
         mut duplicate: impl FnMut(ffi::MPI_Comm, &mut ffi::MPI_Comm) -> i32,
     ) -> Result<[Vec<SimpleCommunicator>; N], Fatal> {
         let bases = bases.map(|comm| comm.as_raw());
@@ -198,7 +231,7 @@ impl<'mpi> Grid<'mpi> {
         });
         let result = self.coordinate_result(setup).and_then(|()| {
             let mut comms = std::array::from_fn(|_| Vec::new());
-            for (base, group) in bases.into_iter().zip(&mut comms) {
+            for ((base, count), group) in bases.into_iter().zip(counts).zip(&mut comms) {
                 for _ in 0..count {
                     // SAFETY: MPI is initialized; COMM_NULL is the output sentinel.
                     let mut raw = unsafe { ffi::RSMPI_COMM_NULL };
@@ -230,35 +263,98 @@ impl<'mpi> Grid<'mpi> {
         Ok(comms)
     }
 
-    fn coordinate_pipeline_count(&self, count: usize) -> Result<(), Fatal> {
-        let local_count = i64::try_from(count).unwrap_or(-1);
-        if self.world.size() > 1 {
-            let local_bounds = [local_count, local_count.saturating_neg()];
-            let mut global_bounds = [0_i64; 2];
-            self.world.all_reduce_into(
-                &local_bounds[..],
-                &mut global_bounds[..],
-                SystemOperation::max(),
-            );
-            let max_count = global_bounds[0];
-            let min_count = -global_bounds[1];
-            if count == 0 {
-                return Err(Fatal::new("at least one MPI pipeline is required"));
+    /// Collectively obtain `count` communicators per direction, idle duplicates
+    /// first. A single agreement covers `local`, the count and which duplicates
+    /// are idle everywhere; only making new ones takes further agreements.
+    fn lease<T, const N: usize>(
+        &self,
+        local: Result<T, Fatal>,
+        directions: [Direction; N],
+        count: usize,
+    ) -> Result<(T, [Vec<Communicator<'mpi>>; N]), Fatal> {
+        let requested = count as u64;
+        let mut agreed = [0_u64; 6];
+        {
+            let cache = self.cache.borrow();
+            let mine = [
+                if local.is_ok() { u64::MAX } else { 0 },
+                // Equal on all ranks iff the two conjunctions are complements.
+                requested,
+                !requested,
+                cache.mask(Direction::Row),
+                cache.mask(Direction::Col),
+                cache.mask(Direction::Full),
+            ];
+            if self.world.size() > 1 {
+                self.world.all_reduce_into(
+                    &mine[..],
+                    &mut agreed[..],
+                    SystemOperation::bitwise_and(),
+                );
+            } else {
+                agreed = mine;
             }
-            if local_count < 0 {
-                return Err(Fatal::new("MPI pipeline count exceeds i64::MAX"));
-            }
-            if min_count <= 0 || min_count != max_count {
-                return Err(Fatal::new(
-                    "MPI pipeline setup failed: peer rank requested an invalid or different pipeline count",
-                ));
-            }
-        } else if count == 0 {
-            return Err(Fatal::new("at least one MPI pipeline is required"));
-        } else if local_count < 0 {
-            return Err(Fatal::new("MPI pipeline count exceeds i64::MAX"));
         }
-        Ok(())
+        let [all_ok, all_bits, all_complement, idle @ ..] = agreed;
+        let value = local?;
+        if all_ok == 0 {
+            return Err(Fatal::new("collective setup failed on a peer rank"));
+        }
+        if count == 0 {
+            return Err(Fatal::new("at least one MPI pipeline is required"));
+        }
+        if all_bits != !all_complement {
+            return Err(Fatal::new(
+                "MPI pipeline setup failed: a peer rank requested a different pipeline count",
+            ));
+        }
+
+        let mut leased = directions.map(|direction| {
+            let mut cache = self.cache.borrow_mut();
+            (0..Cache::LIMIT)
+                .filter(|number| idle[direction as usize] >> number & 1 == 1)
+                .take(count)
+                .map(|number| {
+                    let comm = cache.idle[direction as usize]
+                        .remove(&number)
+                        .expect("idle on every rank");
+                    self.communicator(comm, direction, number)
+                })
+                .collect::<Vec<_>>()
+        });
+        let missing = std::array::from_fn(|i| count - leased[i].len());
+        if missing != [0; N] {
+            let bases = directions.map(|direction| match direction {
+                Direction::Row => &self.row,
+                Direction::Col => &self.col,
+                Direction::Full => &self.world,
+            });
+            let made = self.duplicate_with_errors_return(bases, missing, comm_dup)?;
+            for ((direction, group), comms) in directions.into_iter().zip(&mut leased).zip(made) {
+                for comm in comms {
+                    let number = self.cache.borrow().made[direction as usize];
+                    self.cache.borrow_mut().made[direction as usize] += 1;
+                    group.push(self.communicator(comm, direction, number));
+                }
+            }
+        }
+        Ok((value, leased))
+    }
+
+    fn communicator(
+        &self,
+        comm: SimpleCommunicator,
+        direction: Direction,
+        number: usize,
+    ) -> Communicator<'mpi> {
+        Communicator {
+            comm: Some(comm),
+            tag_ub: self.tag_ub,
+            direction,
+            number,
+            cache: self.cache.clone(),
+            _universe: self.universe,
+        }
     }
 
     pub(crate) fn prepare_full_pipelines_after<T>(
@@ -266,8 +362,8 @@ impl<'mpi> Grid<'mpi> {
         local: Result<T, Fatal>,
         count: usize,
     ) -> Result<(T, Vec<Communicator<'mpi>>), Fatal> {
-        let prepared = self.coordinate_result(local)?;
-        Ok((prepared, self.prepare_full_pipelines(count)?))
+        let (prepared, [full]) = self.lease(local, [Direction::Full], count)?;
+        Ok((prepared, full))
     }
 
     /// Collectively create `count` independent full-grid communicators before
@@ -279,21 +375,16 @@ impl<'mpi> Grid<'mpi> {
     /// any rank fails validation, duplication, or error-handler setup, every
     /// rank returns `Err` without entering subsequent collectives alone.
     ///
+    /// The grid keeps the communicators when they are dropped and hands them
+    /// out again, so only the first calls pay for duplicating them. Every
+    /// operation started on one must therefore be matched on the other ranks,
+    /// as it is after a completed run; one dropped by a panic is not reused.
+    ///
     /// # Errors
     /// Returns an error for a zero or mismatched count, an MPI duplication or
     /// error-handler failure, or a setup failure on a peer rank.
     pub fn prepare_full_pipelines(&self, count: usize) -> Result<Vec<Communicator<'mpi>>, Fatal> {
-        self.coordinate_pipeline_count(count)?;
-        let [comms] = self.duplicate_with_errors_return([&self.world], count, comm_dup)?;
-        Ok(comms
-            .into_iter()
-            .map(|comm| Communicator {
-                comm,
-                tag_ub: self.tag_ub,
-                _universe: self.universe,
-                _local: PhantomData,
-            })
-            .collect())
+        Ok(self.prepare_full_pipelines_after(Ok(()), count)?.1)
     }
 
     /// Collectively create `count` independent chains for each grid direction.
@@ -302,6 +393,11 @@ impl<'mpi> Grid<'mpi> {
     /// Failures are coordinated across all ranks of the grid so that if any
     /// rank fails validation, duplication, or error-handler setup, every rank
     /// returns `Err` without entering subsequent collectives alone.
+    ///
+    /// The grid keeps the communicators when they are dropped and hands them
+    /// out again, so only the first calls pay for duplicating them. Every
+    /// operation started on one must therefore be matched on the other ranks,
+    /// as it is after a completed run; one dropped by a panic is not reused.
     ///
     /// # Errors
     /// Returns an error for a zero or mismatched count, an MPI duplication or
@@ -314,32 +410,11 @@ impl<'mpi> Grid<'mpi> {
     where
         'mpi: 'env,
     {
-        self.coordinate_pipeline_count(count)?;
-
-        let [row_comms, col_comms, full_comms] = self.duplicate_with_errors_return(
-            [&self.row, &self.col, &self.world],
-            count,
-            comm_dup,
-        )?;
-
-        let mut wrap = |comms: Vec<SimpleCommunicator>| -> Vec<Chain<Communicator<'mpi>>> {
-            comms
-                .into_iter()
-                .map(|comm| {
-                    flow.chain(Communicator {
-                        comm,
-                        tag_ub: self.tag_ub,
-                        _universe: self.universe,
-                        _local: PhantomData,
-                    })
-                })
-                .collect()
-        };
-        Ok(Pipelines {
-            row: wrap(row_comms),
-            col: wrap(col_comms),
-            full: wrap(full_comms),
-        })
+        let directions = [Direction::Row, Direction::Col, Direction::Full];
+        let ((), leased) = self.lease(Ok(()), directions, count)?;
+        let [row, col, full] =
+            leased.map(|comms| comms.into_iter().map(|comm| flow.chain(comm)).collect());
+        Ok(Pipelines { row, col, full })
     }
 }
 
@@ -358,7 +433,7 @@ fn pipeline_setup_failures_are_coordinated() {
     let original = unsafe { test_errhandler(base) };
     let mut successful_duplicate = None;
     let mut calls = 0;
-    let result = grid.duplicate_with_errors_return([&grid.col], 2, |base, out| {
+    let result = grid.duplicate_with_errors_return([&grid.col], [2], |base, out| {
         // SAFETY: called inside the duplicate step with a live communicator.
         assert_eq!(
             unsafe { test_errhandler(base) },
@@ -414,6 +489,69 @@ fn pipeline_setup_failures_are_coordinated() {
     dlinalg_flow::run(&mut exec, Options::default(), |flow| {
         assert!(grid.pipelines(flow, if root { 0 } else { 2 }).is_err());
     });
+    check_reuse(&grid);
+}
+
+/// Communicators are reused only when idle on every rank, and never after a
+/// panic, even if the ranks disagree about it.
+#[cfg(test)]
+fn check_reuse(grid: &Grid<'_>) {
+    let numbers = |comms: &[Communicator<'_>]| comms.iter().map(|c| c.number).collect::<Vec<_>>();
+    let root = grid.world.rank() == 0;
+    let made = || grid.cache.borrow().made[Direction::Full as usize];
+    // Every rank must hold the same communicators in the same order.
+    let connected = |comms: &[Communicator<'_>]| {
+        for (i, comm) in comms.iter().enumerate() {
+            let mine = [i as u64, comm.number as u64];
+            let mut request = comm
+                .all_reduce(SystemOperation::max(), mine.to_vec())
+                .unwrap();
+            while !request.poll().unwrap() {}
+            assert_eq!(request.into_buffer(), mine);
+        }
+    };
+
+    let mut first = grid.prepare_full_pipelines(2).unwrap();
+    let (before, reused) = (made(), numbers(&first));
+    connected(&first);
+    // One rank keeps a communicator which the others have returned.
+    let mut kept = first.pop();
+    drop(first);
+    if !root {
+        kept = None;
+    }
+    let second = grid.prepare_full_pipelines(2).unwrap();
+    assert_eq!(numbers(&second), [reused[0], before]);
+    assert_eq!(made(), before + 1);
+    connected(&second);
+    drop((kept, second));
+    let third = grid.prepare_full_pipelines(3).unwrap();
+    assert_eq!(numbers(&third), [reused[0], reused[1], before]);
+    assert_eq!(made(), before + 1, "nothing left to duplicate");
+    connected(&third);
+
+    // Only one rank panics, so only that rank discards the communicator.
+    drop(third);
+    let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    for budget in [1, 2] {
+        let before = made();
+        let lost = grid.prepare_full_pipelines(1).unwrap();
+        let number = lost[0].number;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut exec = threadteam::Exec::new(&pool, budget).unwrap();
+            dlinalg_flow::run(&mut exec, Options::default(), |flow| {
+                for comm in lost {
+                    let _chain = flow.chain(comm);
+                }
+                assert!(!root, "injected panic");
+            });
+        }));
+        assert_eq!(outcome.is_err(), root);
+        let count = Cache::LIMIT.min(before);
+        let next = grid.prepare_full_pipelines(count).unwrap();
+        assert!(!numbers(&next).contains(&number), "reused after a panic");
+        connected(&next);
+    }
 }
 
 #[cfg(test)]
@@ -438,11 +576,29 @@ unsafe fn test_errhandler(comm: ffi::MPI_Comm) -> ffi::MPI_Errhandler {
 }
 
 /// Coordinator-local communicator stored in a Flow chain.
+///
+/// Dropping it returns it to its [`Grid`] for reuse; see [`Grid::pipelines`].
 pub struct Communicator<'mpi> {
-    comm: SimpleCommunicator,
+    /// Present until dropped.
+    comm: Option<SimpleCommunicator>,
     tag_ub: i32,
+    direction: Direction,
+    number: usize,
+    cache: Rc<RefCell<Cache>>,
     _universe: &'mpi Universe,
-    _local: PhantomData<Rc<()>>,
+}
+
+impl Drop for Communicator<'_> {
+    fn drop(&mut self) {
+        // A cancelled run can leave messages or collectives unmatched, which
+        // the next user of the communicator would receive.
+        if self.number < Cache::LIMIT
+            && !std::thread::panicking()
+            && let Some(comm) = self.comm.take()
+        {
+            self.cache.borrow_mut().idle[self.direction as usize].insert(self.number, comm);
+        }
+    }
 }
 
 /// Scalar with a predefined MPI representation.
@@ -507,6 +663,10 @@ impl<T> Drop for Request<'_, T> {
 }
 
 impl<'mpi> Communicator<'mpi> {
+    fn comm(&self) -> &SimpleCommunicator {
+        self.comm.as_ref().expect("present until dropped")
+    }
+
     fn start<T: Scalar>(
         &self,
         mut first: Vec<T>,
@@ -539,7 +699,7 @@ impl<'mpi> Communicator<'mpi> {
     }
 
     fn peer(&self, rank: i32) -> Result<(), Fatal> {
-        if (0..self.comm.size()).contains(&rank) {
+        if (0..self.comm().size()).contains(&rank) {
             Ok(())
         } else {
             Err(Fatal::new("MPI peer or root is outside its communicator"))
@@ -574,7 +734,7 @@ impl<'mpi> Communicator<'mpi> {
         self.peer(root)?;
         // SAFETY: start retains the writable buffer and passes its exact size.
         self.start(buffer, Vec::new(), "MPI_Ibcast", |a, _, n, t, req| unsafe {
-            ffi::MPI_Ibcast(a, n, t, root, self.comm.as_raw(), req)
+            ffi::MPI_Ibcast(a, n, t, root, self.comm().as_raw(), req)
         })
     }
 
@@ -592,7 +752,7 @@ impl<'mpi> Communicator<'mpi> {
         let output = buffer.clone();
         // SAFETY: separate equally sized input/output allocations stay live.
         self.start(buffer, output, "MPI_Ireduce", |a, b, n, t, req| unsafe {
-            ffi::MPI_Ireduce(a, b, n, t, op.as_raw(), root, self.comm.as_raw(), req)
+            ffi::MPI_Ireduce(a, b, n, t, op.as_raw(), root, self.comm().as_raw(), req)
         })
     }
 
@@ -608,7 +768,7 @@ impl<'mpi> Communicator<'mpi> {
         let output = buffer.clone();
         // SAFETY: separate equally sized input/output allocations stay live.
         self.start(buffer, output, "MPI_Iallreduce", |a, b, n, t, req| unsafe {
-            ffi::MPI_Iallreduce(a, b, n, t, op.as_raw(), self.comm.as_raw(), req)
+            ffi::MPI_Iallreduce(a, b, n, t, op.as_raw(), self.comm().as_raw(), req)
         })
     }
 
@@ -626,7 +786,7 @@ impl<'mpi> Communicator<'mpi> {
         self.tag(tag)?;
         // SAFETY: the input allocation stays live until successful completion.
         self.start(buffer, Vec::new(), "MPI_Isend", |a, _, n, t, req| unsafe {
-            ffi::MPI_Isend(a, n, t, peer, tag, self.comm.as_raw(), req)
+            ffi::MPI_Isend(a, n, t, peer, tag, self.comm().as_raw(), req)
         })
     }
 
@@ -644,7 +804,7 @@ impl<'mpi> Communicator<'mpi> {
         self.tag(tag)?;
         // SAFETY: start retains the writable buffer and passes its exact size.
         self.start(buffer, Vec::new(), "MPI_Irecv", |a, _, n, t, req| unsafe {
-            ffi::MPI_Irecv(a, n, t, peer, tag, self.comm.as_raw(), req)
+            ffi::MPI_Irecv(a, n, t, peer, tag, self.comm().as_raw(), req)
         })
     }
 }
