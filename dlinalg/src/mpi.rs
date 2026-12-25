@@ -609,6 +609,8 @@ fn check_retained_request(grid: &Grid<'_>) {
         drop(next);
 
         // Match the receive on the old communicator, which becomes reusable.
+        // Not before rank 0 has seen it pending.
+        grid.world.barrier();
         if rank == sender {
             let cache = grid.cache.borrow();
             cache.idle[full][&number]
