@@ -346,10 +346,12 @@ impl<'env> Scheduler<'env> {
             ..state.stats
         };
         drop(state);
-        drop(chains);
         if let Some(panic) = panic {
+            // The chains are dropped by the unwinding, so that communicators
+            // can tell a cancelled run from a completed one.
             resume_unwind(panic);
         }
+        drop(chains);
         stats
     }
 }

@@ -39,5 +39,15 @@ name = "mpi_band_reduction"
 harness = false
 required-features = ["mpi"]
 
+[[test]]
+name = "mpi_band_to_tridiag"
+harness = false
+required-features = ["mpi"]
+
+[[bench]]
+name = "band_to_tridiag"
+harness = false
+required-features = ["mpi"]
+
 [lints]
 workspace = true

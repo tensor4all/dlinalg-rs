@@ -211,10 +211,15 @@ impl<'env, T: BandScalar> Window<'env, T> {
 /// are repeatable.
 ///
 /// Panel columns are scaled by their maximum component magnitude
-/// (`max(|re|, |im|)`) before summing squares and forming each reflector,
-/// avoiding intermediate overflow and underflow whenever the column norm fits
-/// in the scalar type. As in DLA-Future, an already banded input stays banded
-/// and within the error bound, but signs may flip.
+/// (`max(|re|, |im|)`) before summing squares and forming each reflector. For
+/// any finite nonzero column (including signed zero, subnormal, and `MAX`
+/// entries; bit-identical to `|x|` for real types), this keeps the scale
+/// finite and at least one scaled component at magnitude 1, preventing
+/// intermediate overflow and total norm underflow whenever the column norm
+/// fits in the scalar type; components much smaller than the column maximum
+/// (or their squares) can still underflow relative to the scale. As in
+/// DLA-Future, an already banded input stays banded and within the error
+/// bound, but signs may flip.
 ///
 /// MPI errors end the job, as configured by [`Grid::flow_options`], which is
 /// applied to `options`.

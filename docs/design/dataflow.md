@@ -191,11 +191,30 @@ G1, G2, G3 and G5 are therefore necessary. **G4 is not needed** while G2 and G3 
 
 In DLA-Future, each sweep of the band to tridiagonal reduction is a long task that waits on a semaphore at every step until the previous sweep is far enough ahead. pika can suspend such a task. An operating-system thread would block a worker, violating A2.
 
-Proposal: divide the band into blocks of columns and each sweep into chunks. Chunk `j` of a sweep writes blocks `j` and `j + 1`, because a step crosses at most one block boundary if a block is at least as wide as the columns one step touches (about twice the band width). The access order then lets sweep `s + 1` follow sweep `s` at a distance of about two chunks. The sweep's own state is one more datum passed from chunk to chunk.
+Instead the band is divided into blocks of columns and each sweep into chunks. Chunk `j` of a sweep holds the steps whose first column lies in block `j`. A step writes `band` columns, so with blocks at least `band` wide the chunk writes block `j` and at most the first columns of block `j + 1`. The access order then lets sweep `s + 1` follow sweep `s` at a distance of about two chunks. The sweep's own state, its reflector, is one more datum passed from chunk to chunk.
 
-This needs no new task kind, and no shared mutable band. Its costs are more tasks, and kernels that must handle a step lying across two blocks; DLA-Future's distributed version already handles split blocks. The block width sets the balance between parallelism and overhead and must be measured.
+This needs no new task kind, and no shared mutable band. Its costs are more tasks, and kernels that must handle a step lying across two blocks, as DLA-Future's distributed version does.
 
-If this proves too slow, the fallback is a resumable task that returns to the queue until a counter reaches a value.
+Across ranks the blocks are dealt in groups. At a group boundary the first `band` columns of the next block (all of it, if it is narrower than two bands) are a datum of their own, which visits the previous rank for each chunk that needs it, and the reflector moves on to the next rank.
+
+Measured on one rank with 4 cores pinned via `taskset -c 0-3` on an idle slot (AMD Ryzen AI 9 HX 470, 12 cores, SMT off, `performance` governor, boost enabled, `top` 99.2% idle before launch):
+
+```sh
+taskset -c 0-3 env DLINALG_B2T_N=4096 DLINALG_B2T_THREADS=4 \
+  DLINALG_B2T_BANDS=16,32,64,128 \
+  cargo bench --locked -p dlinalg --features mpi --bench band_to_tridiag
+```
+
+`f64`, order 4096, 4 threads, best of 3 (s). "One thread per sweep" is the semaphore scheme with a lock per `band` columns. "Tasks (default)" uses `max(2 * band, 256)` columns (256 columns at all four band widths); "Tasks (best)" is the fastest tested block width (`factor * band` for `factor` in 1, 2, 4, 8, 16); "Tasks (1 × band)" is the narrowest block width.
+
+| Band | Sequential (s) | One thread per sweep (s) | Tasks, default 256 (s) | Tasks, best (s) | Tasks, 1 × band (s) | Default / semaphore | 1 × band / semaphore |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1.439 | 0.361 | 0.597 | 0.597 (256) | 1.760 | 1.65× | 4.88× |
+| 32 | 2.413 | 0.641 | 0.891 | 0.878 (128) | 1.420 | 1.39× | 2.22× |
+| 64 | 4.425 | 1.193 | 1.513 | 1.431 (128) | 1.572 | 1.27× | 1.32× |
+| 128 | 8.230 | 2.335 | 2.713 | 2.494 (128) | 2.494 | 1.16× | 1.07× |
+
+Two things limit the tasks. The lag of two chunks between sweeps bounds the speedup by about `n / (4 * block)`, which grows with the order (at `n = 4096` and 256-column blocks, at most ~4 sweeps overlap). Blocks narrow enough to lift that bound make tasks so short that the executor dominates: at `1 × band`, the >= 2× slowdown relative to the semaphore scheme persists under pinned cores (`4.88×` at band 16, where `inline` already takes 2.922 s vs 1.439 s sequential, and `2.22×` at band 32, where `inline` takes 3.165 s). At the default 256-column block width on 4 pinned cores, tasks stay within 1.16×–1.65× of one thread per sweep (1.65× at band 16, 1.39× at band 32). Whether to add the resumable-task fallback is decided separately.
 
 ## 8. Memory safety
 
@@ -204,6 +223,7 @@ If this proves too slow, the fallback is a resumable task that returns to the qu
 - **Tiles** are `RwLock<MatMut>`-like cells over disjoint windows, obtained by safe splitting. The executor guarantees that a lock is free when a task starts, so tasks use `try_read` / `try_write`; a failure is a bug and panics. A scheduling bug thus cannot cause a data race.
 - **Gang members** claim the tiles they write in the same way, and release them before a barrier.
 - **Coordinator-only values.** threadteam runs one shared closure on all participants, so everything it captures must be `Sync`. Open MPI communicators are not `Sync`. A chain keeps its communicator in a `send_wrapper::SendWrapper`, which checks at run time that only the creating thread touches or drops its content. The run holds one reference until all other closures are dropped. The same wrapper carries the outer closure to the leader.
+- **Communicators are reused.** `MPI_Comm_dup` synchronizes its members several times, which dominated small problems. The grid therefore keeps the duplicates behind its chains and lends them to later runs. One agreement per call covers the number of pipelines, local setup errors and which duplicates are idle on every rank. A duplicate is idle once its chain is dropped and every request started on it has completed. This is safe after a completed run: every message has been received, and collectives start in the order of the chain. A cancelled run drops its chains while unwinding, and the grid discards those communicators.
 - **Buffers in flight** are owned by the operation. Buffers of gang members move to the coordinator and back, without copying. For tiles, the first version copies into an owned contiguous buffer. Lending a tile directly to MPI is a later optimization, and its `unsafe` belongs to the MPI adapter of the solver.
 
 The adapter must not free a buffer before its request has completed, also when an error occurs.
@@ -264,5 +284,5 @@ Gang-request timing was measured at `328a3f8` on evo2 (`EVO-X2`, `nproc=16`, max
 ## 13. Open questions
 
 1. Is losing one core acceptable with few cores per rank? If not, let the coordinator run short tasks as well. The rules of section 6 stay valid as long as it never runs a gang member and its tasks terminate.
-2. Does section 7 reach the speed of the semaphore version?
+2. Section 7 does not reach the speed of the semaphore version at narrow bands. Is a resumable task or a cheaper queue worth it there?
 3. How much does copying tiles for communication cost?
