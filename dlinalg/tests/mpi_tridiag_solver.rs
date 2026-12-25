@@ -11,18 +11,18 @@ use threadteam::{Exec, Pool};
 
 trait Element: EigenvectorScalar {
     const EPS: f64;
-    /// The largest power of ten used to scale the test matrices.
-    const RANGE: i32;
+    /// The powers of ten used to scale the test matrices down and up.
+    const RANGE: (i32, i32);
     fn wide(self) -> Complex64;
     fn float(value: f64) -> Self::Float;
     fn wide_float(value: Self::Float) -> f64;
 }
 
 macro_rules! element {
-    ($t:ty, $r:ty, $range:literal, $wide:expr) => {
+    ($t:ty, $r:ty, $range:expr, $wide:expr) => {
         impl Element for $t {
             const EPS: f64 = <$r>::EPSILON as f64;
-            const RANGE: i32 = $range;
+            const RANGE: (i32, i32) = $range;
             fn wide(self) -> Complex64 {
                 $wide(self)
             }
@@ -35,13 +35,13 @@ macro_rules! element {
         }
     };
 }
-element!(f32, f32, 30, |x| Complex64::new(x as f64, 0.0));
-element!(f64, f64, 290, |x| Complex64::new(x, 0.0));
-element!(Complex32, f32, 30, |x: Complex32| Complex64::new(
+element!(f32, f32, (-37, 30), |x| Complex64::new(x as f64, 0.0));
+element!(f64, f64, (-307, 290), |x| Complex64::new(x, 0.0));
+element!(Complex32, f32, (-37, 30), |x: Complex32| Complex64::new(
     x.re as f64,
     x.im as f64
 ));
-element!(Complex64, f64, 290, |x| x);
+element!(Complex64, f64, (-307, 290), |x| x);
 
 /// A seeded value in `[-0.5, 0.5)`.
 fn random(i: usize, salt: u64) -> f64 {
@@ -65,10 +65,13 @@ enum Problem {
     Split,
     /// Known eigenvalues.
     Laplacian,
+    TinyLaplacian,
+    /// Random blocks of very different size, coupled weakly.
+    Graded,
 }
 
 impl Problem {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Random,
         Self::Tiny,
         Self::Huge,
@@ -76,20 +79,25 @@ impl Problem {
         Self::Uncoupled,
         Self::Split,
         Self::Laplacian,
+        Self::TinyLaplacian,
+        Self::Graded,
     ];
 
     /// Diagonal and off-diagonal entries.
-    fn matrix(self, n: usize, eps: f64, range: i32) -> (Vec<f64>, Vec<f64>) {
+    fn matrix(self, n: usize, eps: f64, range: (i32, i32)) -> (Vec<f64>, Vec<f64>) {
         let scale = match self {
-            Self::Tiny => 10_f64.powi(-range),
-            Self::Huge => 10_f64.powi(range),
+            Self::Tiny | Self::TinyLaplacian => 10_f64.powi(range.0),
+            Self::Huge => 10_f64.powi(range.1),
             _ => 1.0,
         };
+        // From one down to almost the smallest numbers.
+        let grade = |i: usize| 10_f64.powi((i / 6).min(3) as i32 * (range.0 + 4) / 3);
         let d = |i: usize| match self {
             Self::Random | Self::Tiny | Self::Huge | Self::Split => scale * random(i, 1),
             Self::Wilkinson => (i as f64 - (n as f64 - 1.0) / 2.0).abs(),
             Self::Uncoupled => 1.0,
-            Self::Laplacian => 2.0,
+            Self::Laplacian | Self::TinyLaplacian => scale * 2.0,
+            Self::Graded => grade(i) * random(i, 1),
         };
         let e = |i: usize| match self {
             Self::Random | Self::Tiny | Self::Huge => scale * random(i, 2),
@@ -97,7 +105,8 @@ impl Problem {
             Self::Uncoupled => 0.01 * eps,
             Self::Split if i % 3 == 2 => 0.0,
             Self::Split => random(i, 2),
-            Self::Laplacian => -1.0,
+            Self::Laplacian | Self::TinyLaplacian => -scale,
+            Self::Graded => grade(i + 1) * random(i, 2),
         };
         ((0..n).map(d).collect(), (1..n).map(|i| e(i - 1)).collect())
     }
@@ -196,12 +205,13 @@ fn check(problem: Problem, d: &[f64], e: &[f64], values: &[f64], q: &[f64], eps:
         "{what}: orthogonality {loss:e} above {bound:e}"
     );
     for (j, value) in values.iter().enumerate() {
-        let exact = match problem {
-            Problem::Laplacian => {
+        // The largest entry of a Laplacian is two.
+        let (value, exact) = match problem {
+            Problem::Laplacian | Problem::TinyLaplacian => {
                 let angle = (j + 1) as f64 * std::f64::consts::PI / (n + 1) as f64;
-                2.0 - 2.0 * angle.cos()
+                (value / scale * 2.0, 2.0 - 2.0 * angle.cos())
             }
-            Problem::Uncoupled => 1.0,
+            Problem::Uncoupled => (*value, 1.0),
             _ => continue,
         };
         assert!((value - exact).abs() <= bound * matrix_norm, "{what}: {j}");
@@ -346,6 +356,12 @@ fn brief<T: Element>(grid: &Grid<'_>, pool: &Pool, problems: &[Problem]) {
     for &problem in problems {
         solve::<T>(grid, pool, problem, 13, layout);
     }
+    let layout = Layout {
+        tile: 4,
+        block: 4,
+        ..layout
+    };
+    solve::<T>(grid, pool, Problem::TinyLaplacian, 8, layout);
 }
 
 fn main() {

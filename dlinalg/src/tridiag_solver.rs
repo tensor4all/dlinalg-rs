@@ -67,7 +67,7 @@ pub trait SolverReal: Real + RealField {
     const SQRT_HALF: Self;
     /// Eight times the distance from one to the next larger value.
     const EIGHT_EPSILON: Self;
-    /// A power of two whose product with the smallest positive value is normal.
+    /// The inverse of the smallest normal value, a power of two.
     const LARGE: Self;
     /// Absolute value.
     fn magnitude(self) -> Self;
@@ -77,6 +77,8 @@ pub trait SolverReal: Real + RealField {
     fn hypotenuse(self, other: Self) -> Self;
     /// The magnitude of `self` with the sign of `other`.
     fn with_sign(self, other: Self) -> Self;
+    /// The nearest value in `[low, high]`.
+    fn clamped(self, low: Self, high: Self) -> Self;
 }
 
 macro_rules! solver_real {
@@ -100,12 +102,15 @@ macro_rules! solver_real {
             fn with_sign(self, other: Self) -> Self {
                 self.copysign(other)
             }
+            fn clamped(self, low: Self, high: Self) -> Self {
+                self.clamp(low, high)
+            }
         }
     };
 }
-// 2^100 and 2^1000.
-solver_real!(f32, 0x7180_0000, std::f32::consts::FRAC_1_SQRT_2);
-solver_real!(f64, 0x7e70_0000_0000_0000, std::f64::consts::FRAC_1_SQRT_2);
+// 2^126 and 2^1022.
+solver_real!(f32, 0x7e80_0000, std::f32::consts::FRAC_1_SQRT_2);
+solver_real!(f64, 0x7fd0_0000_0000_0000, std::f64::consts::FRAC_1_SQRT_2);
 
 /// Scalars of the eigenvector matrix of [`tridiagonal_eigen`]: `f32`, `f64`,
 /// `c32` and `c64`.
@@ -397,7 +402,8 @@ pub fn tridiagonal_eigen<T: EigenvectorScalar>(
     TridiagonalEigen { eigenvalues, stats }
 }
 
-/// A power of two which brings the largest entry into `[1, 2)`, if possible.
+/// A power of two which brings the largest entry into `[1, 2)`, unless
+/// that entry is subnormal.
 fn scale_of<T: SolverReal>(entries: impl Iterator<Item = T>) -> T {
     let mut largest = T::ZERO;
     for x in entries {

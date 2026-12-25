@@ -126,6 +126,67 @@ fn equal_values_are_rotated_away() {
     assert_eq!((plan.kept, plan.rotations.len()), (1, 10));
 }
 
+/// Weights of about `small` except for the entry `large` of each half.
+fn small_rows(split: usize, n: usize, large: [usize; 2], small: f64) -> Vec<f64> {
+    let mut z = vec![small; n];
+    z[large[0]] = 1.0;
+    z[split + large[1]] = 1.0;
+    let (a, b) = z.split_at_mut(split);
+    for half in [a, b] {
+        let norm = half.iter().map(|x| x * x).sum::<f64>().sqrt();
+        half.iter_mut().for_each(|x| *x /= norm);
+    }
+    z
+}
+
+/// Many rotations which hardly change a pole must not add up their rounding.
+#[test]
+fn runs_of_equal_values_do_not_drift() {
+    // With 1.3, 12 and 4.0 the drift once left two poles in the wrong order.
+    for value in [1.0, -1.0, 0.3, 0.7, 1.3, 1.9] {
+        for (half, factor) in [(12, 1.0), (12, 4.0), (40, 2.0), (40, 16.0)] {
+            for large in [[0, half - 1], [0, 0], [half - 1, 0]] {
+                let z = small_rows(half, 2 * half, large, factor * EPS.sqrt());
+                let plan = check(0.5, &vec![value; half], &vec![value; half], &z);
+                assert_eq!((plan.kept, plan.rotations.len()), (1, 2 * half - 1));
+                assert!(plan.poles.iter().all(|&x| x == value), "{:?}", plan.poles);
+            }
+        }
+    }
+}
+
+/// The same with values a few units in the last place apart, and with another
+/// run which has to stay above the first one.
+#[test]
+fn runs_of_nearly_equal_values_stay_in_order() {
+    for half in [12, 40] {
+        for step in [0.0, EPS, 8.0 * EPS, 40.0 * EPS] {
+            for large in [[0, half - 1], [half - 1, 0], [half / 2, half / 2]] {
+                let values: Vec<_> = (0..half)
+                    .map(|j| {
+                        let run = if j < half / 2 { 0.7 } else { 0.7 + 1e-7 };
+                        run + j as f64 * step
+                    })
+                    .collect();
+                let z = small_rows(half, 2 * half, large, EPS.sqrt());
+                let plan = check(0.5, &values, &values, &z);
+                let range = values[0]..=values[half - 1];
+                assert!(plan.poles.iter().all(|x| range.contains(x)));
+            }
+        }
+    }
+}
+
+/// Deflation compares with the problem at hand, not with the unit rows.
+#[test]
+fn small_problems_are_not_deflated() {
+    for scale in [1e-14, 1e-30, 1e-150] {
+        let d: Vec<_> = (0..13).map(|j| scale * random(j, 11)).collect();
+        let plan = check(0.7 * scale, &d[..7], &d[7..], &rows(7, 13, 1));
+        assert_eq!((plan.kept, plan.rotations.len()), (13, 0));
+    }
+}
+
 #[test]
 fn negligible_entries_are_deflated() {
     let d = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];

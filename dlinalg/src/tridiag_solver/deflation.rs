@@ -99,9 +99,13 @@ impl<T: SolverReal> Plan<T> {
         let shifted: Vec<usize> = lower.order.iter().map(|&j| split + j).collect();
         let sorted = merge(&d, &upper.order, &shifted);
 
-        // As in LAPACK 3.10 dlaed2, for a matrix scaled to norm one.
+        // LAPACK 3.10 dlaed2 compares with the largest entry of z, which is
+        // about one. Using rho instead keeps the criterion relative to the size
+        // of this problem, which may be a small part of the matrix. The floor
+        // is negligible in a matrix scaled to norm one; below it, the squares
+        // in the norms of the eigenvectors could overflow.
         let largest = |x: &[T]| x.iter().fold(T::ZERO, |m, x| m.max_value(x.magnitude()));
-        let tolerance = T::EIGHT_EPSILON * largest(&d).max_value(largest(&z));
+        let tolerance = T::EIGHT_EPSILON * largest(&d).max_value(rho).max_value(T::SCALE_DOWN);
         let mut kinds = vec![Kind::Upper; n];
         kinds[split..].fill(Kind::Lower);
         let rotations = deflate(rho, tolerance, &sorted, &mut d, &mut z, &mut kinds);
@@ -235,7 +239,13 @@ fn deflate<T: SolverReal>(
             continue;
         }
         (z[x], z[y]) = (r, T::ZERO);
-        (d[x], d[y]) = (d[x] * c * c + d[y] * s * s, d[x] * s * s + d[y] * c * c);
+        // Not as in DLA-Future: d[x] c^2 + d[y] s^2 rounds even for equal values,
+        // and over many rotations d[x] could drift past a later pole. Moving it
+        // up by a clamped amount keeps the poles in order.
+        let (low, high) = (d[x], d[y]);
+        let delta = (high - low) * s * s;
+        d[x] = (low + delta).clamped(low, high);
+        d[y] = (high - delta).clamped(low, high);
         rotations.push(Rotation { x, y, c, s });
         if kinds[x] != kinds[y] {
             kinds[x] = Kind::Dense;
