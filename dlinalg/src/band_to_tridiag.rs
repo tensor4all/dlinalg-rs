@@ -46,14 +46,14 @@ const MAX_TAG_WINDOW: i32 = 4096;
 
 /// Bounded point-to-point MPI tag counter keeping a margin below `MPI_TAG_UB`.
 #[derive(Clone, Debug)]
-struct TagCounter {
+pub(crate) struct TagCounter {
     next: i32,
     modulus: i32,
     upper_bound: i32,
 }
 
 impl TagCounter {
-    fn new(tag_ub: i32) -> Result<Self, Fatal> {
+    pub(crate) fn new(tag_ub: i32) -> Result<Self, Fatal> {
         let upper_bound = tag_ub
             .checked_sub(TAG_MARGIN)
             .filter(|&bound| bound >= 0)
@@ -87,14 +87,14 @@ impl TagCounter {
 
 /// Per-pair bounded tags and reuse-serialization tokens for point-to-point
 /// communication on a shared chain.
-struct TagBook {
+pub(crate) struct TagBook {
     template: TagCounter,
     counters: HashMap<(usize, usize), TagCounter>,
     tokens: HashMap<(usize, bool, i32), Data<()>>,
 }
 
 impl TagBook {
-    fn new(template: TagCounter) -> Self {
+    pub(crate) fn new(template: TagCounter) -> Self {
         Self {
             template,
             counters: HashMap::new(),
@@ -109,7 +109,12 @@ impl TagBook {
             .next()
     }
 
-    fn next_send<'env>(&mut self, f: &mut Flow<'_, 'env>, me: usize, to: usize) -> (i32, Data<()>) {
+    pub(crate) fn next_send<'env>(
+        &mut self,
+        f: &mut Flow<'_, 'env>,
+        me: usize,
+        to: usize,
+    ) -> (i32, Data<()>) {
         let tag = self.next_tag(me, to);
         let token = self
             .tokens
@@ -119,7 +124,7 @@ impl TagBook {
         (tag, token)
     }
 
-    fn next_recv<'env>(
+    pub(crate) fn next_recv<'env>(
         &mut self,
         f: &mut Flow<'_, 'env>,
         from: usize,
@@ -300,6 +305,22 @@ pub struct Tridiagonal<T: TridiagScalar> {
     pub stats: Stats,
 }
 
+/// Number of sweeps for a matrix of order `n`.
+pub(crate) fn sweeps(n: usize, complex: bool) -> usize {
+    n.saturating_sub(if complex { 1 } else { 2 })
+}
+
+/// Number of steps, and so of reflectors, of a sweep.
+pub(crate) fn steps(n: usize, band: usize, sweep: usize) -> usize {
+    // With band width one, and in the last complex sweep, a step leaves
+    // no bulge behind.
+    if band == 1 || sweep + 2 == n {
+        1
+    } else {
+        (n - sweep - 2).div_ceil(band)
+    }
+}
+
 /// How sweeps and columns are cut and dealt. The same on every rank.
 #[derive(Clone, Copy)]
 struct Layout {
@@ -314,17 +335,11 @@ struct Layout {
 
 impl Layout {
     fn sweeps(self) -> usize {
-        self.n.saturating_sub(if self.complex { 1 } else { 2 })
+        sweeps(self.n, self.complex)
     }
 
     fn steps(self, sweep: usize) -> usize {
-        // With band width one, and in the last complex sweep, a step leaves
-        // no bulge behind.
-        if self.band == 1 || sweep + 2 == self.n {
-            1
-        } else {
-            (self.n - sweep - 2).div_ceil(self.band)
-        }
+        steps(self.n, self.band, sweep)
     }
 
     /// First column (and row minus one band) of a step.
@@ -516,7 +531,7 @@ fn chase<T: TridiagScalar>(
 }
 
 /// Send a copy of `data`, or of what `pack` makes of it.
-fn send<'env, T: TridiagScalar, D: Send + Sync + 'env>(
+pub(crate) fn send<'env, T: TridiagScalar, D: Send + Sync + 'env>(
     f: &mut Flow<'_, 'env>,
     chain: &Chain<Communicator<'env>>,
     peer: usize,
@@ -539,7 +554,7 @@ fn send<'env, T: TridiagScalar, D: Send + Sync + 'env>(
 
 /// Receive `len` elements and hand them to `unpack`.
 #[allow(clippy::too_many_arguments)]
-fn receive<'env, T: TridiagScalar, D: Send + Sync + 'env>(
+pub(crate) fn receive<'env, T: TridiagScalar, D: Send + Sync + 'env>(
     f: &mut Flow<'_, 'env>,
     chain: &Chain<Communicator<'env>>,
     peer: usize,

@@ -200,6 +200,14 @@ impl Axis {
         }
     }
 
+    /// The same elements on the same ranks, cut into tiles of size `tile`,
+    /// which must divide the block size.
+    #[cfg(feature = "mpi")]
+    pub(crate) fn retiled(self, tile: usize) -> Self {
+        assert!(tile != 0 && self.block.is_multiple_of(tile));
+        Self { tile, ..self }
+    }
+
     pub(crate) fn replicated(self) -> Self {
         Self {
             ranks: 1,

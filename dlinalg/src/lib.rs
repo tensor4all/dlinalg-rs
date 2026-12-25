@@ -38,6 +38,16 @@ mod tridiag_solver;
 pub use tridiag_solver::{EigenvectorScalar, SolverReal, TridiagonalEigen, tridiagonal_eigen};
 
 #[cfg(feature = "mpi")]
+mod bt_band_to_tridiag;
+#[cfg(feature = "mpi")]
+pub use bt_band_to_tridiag::bt_band_to_tridiagonal;
+
+#[cfg(feature = "mpi")]
+mod bt_reduction_to_band;
+#[cfg(feature = "mpi")]
+pub use bt_reduction_to_band::bt_reduction_to_band;
+
+#[cfg(feature = "mpi")]
 mod tile_tasks;
 
 #[cfg(feature = "mpi")]
