@@ -65,10 +65,9 @@ fn check(rho: f64, upper: &[f64], lower: &[f64], z: &[f64]) -> Plan<f64> {
             let (x, y) = (row[r.x], row[r.y]);
             (row[r.x], row[r.y]) = (r.c * x + r.s * y, r.c * y - r.s * x);
         }
-        for j in 0..n {
-            let (x, y) = (a[r.x][j], a[r.y][j]);
-            (a[r.x][j], a[r.y][j]) = (r.c * x + r.s * y, r.c * y - r.s * x);
-        }
+        let (x, y) = (a[r.x].clone(), a[r.y].clone());
+        a[r.x] = x.iter().zip(&y).map(|(x, y)| r.c * x + r.s * y).collect();
+        a[r.y] = x.iter().zip(&y).map(|(x, y)| r.c * y - r.s * x).collect();
     }
     for (i, &p) in plan.row_pole.iter().enumerate() {
         for (j, &q) in plan.row_pole.iter().enumerate() {

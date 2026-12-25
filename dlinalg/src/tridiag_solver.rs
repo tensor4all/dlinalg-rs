@@ -353,8 +353,8 @@ pub fn tridiagonal_eigen<T: EigenvectorScalar>(
     // Cuppen's decomposition (LAPACK working note 69).
     for k in 1..dist.rows.tiles() {
         let split = dist.rows.tile_range(k).expect("tile in range").start;
-        d[split - 1] = d[split - 1] - e[split - 1].magnitude();
-        d[split] = d[split] - e[split - 1].magnitude();
+        d[split - 1] -= e[split - 1].magnitude();
+        d[split] -= e[split - 1].magnitude();
     }
 
     let (nr, nc) = grid.shape();
@@ -401,8 +401,8 @@ pub fn tridiagonal_eigen<T: EigenvectorScalar>(
 fn scale_of<T: SolverReal>(entries: impl Iterator<Item = T>) -> T {
     let mut largest = T::ZERO;
     for x in entries {
-        // The difference is NaN for infinities and NaN.
-        assert!(x - x == T::ZERO, "matrix entries must be finite");
+        // The product is NaN for infinities and NaN.
+        assert!(x * T::ZERO == T::ZERO, "matrix entries must be finite");
         largest = largest.max_value(x.magnitude());
     }
     let mut scale = T::ONE;
@@ -410,10 +410,10 @@ fn scale_of<T: SolverReal>(entries: impl Iterator<Item = T>) -> T {
         return scale;
     }
     while largest * scale >= T::TWO {
-        scale = scale * T::HALF;
+        scale *= T::HALF;
     }
     while largest * scale < T::ONE && scale < T::LARGE {
-        scale = scale * T::TWO;
+        scale *= T::TWO;
     }
     scale
 }

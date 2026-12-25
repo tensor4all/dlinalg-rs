@@ -191,12 +191,11 @@ impl<'env, T: SolverReal> Body<'env, T> {
                         let distance = (d[pole] - shift) - mu;
                         tile[(i, j)] = distance;
                         let product = &mut part.products[offset + i];
-                        *product = *product
-                            * if pole == root {
-                                distance
-                            } else {
-                                distance / (d[pole] - d[root])
-                            };
+                        *product *= if pole == root {
+                            distance
+                        } else {
+                            distance / (d[pole] - d[root])
+                        };
                     }
                 }
             }
@@ -209,7 +208,7 @@ impl<'env, T: SolverReal> Body<'env, T> {
             for column in &self.columns {
                 let part = member.read(&column.part);
                 for (product, &factor) in products.iter_mut().zip(&part.products) {
-                    *product = *product * factor;
+                    *product *= factor;
                 }
                 let first = self.layout.tile_columns(column.index).start - start;
                 roots[first..first + part.roots.len()].copy_from_slice(&part.roots);
@@ -242,7 +241,7 @@ impl<'env, T: SolverReal> Body<'env, T> {
                             if pole < plan.kept {
                                 let x = weights[offset + i] / tile[(i, j)];
                                 tile[(i, j)] = x;
-                                *square = *square + x * x;
+                                *square += x * x;
                             }
                         }
                     }
@@ -277,7 +276,7 @@ impl<'env, T: SolverReal> Body<'env, T> {
                 let mut tile = tile.try_write().expect("unlocked tile");
                 for (j, &norm) in norms.iter().enumerate() {
                     for i in 0..tile.nrows() {
-                        tile[(i, j)] = tile[(i, j)] * norm;
+                        tile[(i, j)] *= norm;
                     }
                 }
             }

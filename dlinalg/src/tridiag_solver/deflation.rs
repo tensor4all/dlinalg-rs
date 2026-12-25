@@ -89,7 +89,7 @@ impl<T: SolverReal> Plan<T> {
         assert!(z.len() == n && owners.len() == n);
         // Two rows of norm one: normalize z, and move its factor to rho > 0.
         for (j, x) in z.iter_mut().enumerate() {
-            *x = *x * T::SQRT_HALF;
+            *x *= T::SQRT_HALF;
             if j < split && rho < T::ZERO {
                 *x = -*x;
             }
