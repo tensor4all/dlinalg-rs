@@ -4,7 +4,14 @@
 // Grid adapted from DLA-Future include/dlaf/communication/communicator_grid.h at 09fe442.
 //! Coordinator-only MPI communicators and owned nonblocking requests.
 
-use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, marker::PhantomData, ptr, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ffi::c_void,
+    marker::PhantomData,
+    ptr,
+    rc::Rc,
+};
 
 use dlinalg_flow::{Chain, Fatal, Flow, Options, Pending};
 use mpi::{
@@ -348,11 +355,14 @@ impl<'mpi> Grid<'mpi> {
         number: usize,
     ) -> Communicator<'mpi> {
         Communicator {
-            comm: Some(comm),
+            lease: Rc::new(Lease {
+                comm: Some(comm),
+                direction,
+                number,
+                discard: Cell::new(false),
+                cache: self.cache.clone(),
+            }),
             tag_ub: self.tag_ub,
-            direction,
-            number,
-            cache: self.cache.clone(),
             _universe: self.universe,
         }
     }
@@ -375,10 +385,11 @@ impl<'mpi> Grid<'mpi> {
     /// any rank fails validation, duplication, or error-handler setup, every
     /// rank returns `Err` without entering subsequent collectives alone.
     ///
-    /// The grid keeps the communicators when they are dropped and hands them
-    /// out again, so only the first calls pay for duplicating them. Every
-    /// operation started on one must therefore be matched on the other ranks,
-    /// as it is after a completed run; one dropped by a panic is not reused.
+    /// The grid keeps the communicators and hands them out again once they are
+    /// dropped and every [`Request`] started on them has completed, so only the
+    /// first calls pay for duplicating them. Every operation started on one must
+    /// therefore be matched on the other ranks, as it is after a completed run;
+    /// one dropped by a panic is not reused.
     ///
     /// # Errors
     /// Returns an error for a zero or mismatched count, an MPI duplication or
@@ -394,10 +405,11 @@ impl<'mpi> Grid<'mpi> {
     /// rank fails validation, duplication, or error-handler setup, every rank
     /// returns `Err` without entering subsequent collectives alone.
     ///
-    /// The grid keeps the communicators when they are dropped and hands them
-    /// out again, so only the first calls pay for duplicating them. Every
-    /// operation started on one must therefore be matched on the other ranks,
-    /// as it is after a completed run; one dropped by a panic is not reused.
+    /// The grid keeps the communicators and hands them out again once they are
+    /// dropped and every [`Request`] started on them has completed, so only the
+    /// first calls pay for duplicating them. Every operation started on one must
+    /// therefore be matched on the other ranks, as it is after a completed run;
+    /// one dropped by a panic is not reused.
     ///
     /// # Errors
     /// Returns an error for a zero or mismatched count, an MPI duplication or
@@ -490,19 +502,21 @@ fn pipeline_setup_failures_are_coordinated() {
         assert!(grid.pipelines(flow, if root { 0 } else { 2 }).is_err());
     });
     check_reuse(&grid);
+    check_retained_request(&grid);
 }
 
 /// Communicators are reused only when idle on every rank, and never after a
 /// panic, even if the ranks disagree about it.
 #[cfg(test)]
 fn check_reuse(grid: &Grid<'_>) {
-    let numbers = |comms: &[Communicator<'_>]| comms.iter().map(|c| c.number).collect::<Vec<_>>();
+    let numbers =
+        |comms: &[Communicator<'_>]| comms.iter().map(|c| c.lease.number).collect::<Vec<_>>();
     let root = grid.world.rank() == 0;
     let made = || grid.cache.borrow().made[Direction::Full as usize];
     // Every rank must hold the same communicators in the same order.
     let connected = |comms: &[Communicator<'_>]| {
         for (i, comm) in comms.iter().enumerate() {
-            let mine = [i as u64, comm.number as u64];
+            let mine = [i as u64, comm.lease.number as u64];
             let mut request = comm
                 .all_reduce(SystemOperation::max(), mine.to_vec())
                 .unwrap();
@@ -536,7 +550,7 @@ fn check_reuse(grid: &Grid<'_>) {
     for budget in [1, 2] {
         let before = made();
         let lost = grid.prepare_full_pipelines(1).unwrap();
-        let number = lost[0].number;
+        let number = lost[0].lease.number;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut exec = threadteam::Exec::new(&pool, budget).unwrap();
             dlinalg_flow::run(&mut exec, Options::default(), |flow| {
@@ -552,6 +566,75 @@ fn check_reuse(grid: &Grid<'_>) {
         assert!(!numbers(&next).contains(&number), "reused after a panic");
         connected(&next);
     }
+}
+
+/// A request that outlives its communicator keeps it from being reused until
+/// the operation completes, and forever if the communicator was dropped by a
+/// panic.
+#[cfg(test)]
+fn check_retained_request(grid: &Grid<'_>) {
+    const TAG: i32 = 7;
+    const OLD: u64 = 1;
+    const NEW: u64 = 2;
+    fn wait(mut request: Request<'_, u64>) -> Vec<u64> {
+        while !request.poll().unwrap() {}
+        request.into_buffer()
+    }
+    let (rank, size) = (grid.world.rank(), grid.world.size());
+    let sender = size - 1;
+    let full = Direction::Full as usize;
+
+    // Rank 0 keeps only the receive; every rank drops the communicator. The
+    // sender needs a cached communicator of its own, hence at least two ranks.
+    if size > 1 {
+        let comm = grid.prepare_full_pipelines(1).unwrap().pop().unwrap();
+        let number = comm.lease.number;
+        let mut retained = (rank == 0).then(|| comm.receive(sender, TAG, vec![0_u64]).unwrap());
+        drop(comm);
+        assert_eq!(
+            grid.cache.borrow().idle[full].contains_key(&number),
+            rank != 0
+        );
+
+        // The same peers and tag on the next lease must not reach the receive.
+        let next = grid.prepare_full_pipelines(1).unwrap().pop().unwrap();
+        assert_ne!(next.lease.number, number, "reused with an active receive");
+        if rank == sender {
+            wait(next.send(0, TAG, vec![NEW]).unwrap());
+        }
+        if let Some(request) = &mut retained {
+            assert_eq!(wait(next.receive(sender, TAG, vec![0]).unwrap()), [NEW]);
+            assert!(!request.poll().unwrap(), "matched the next lease's message");
+        }
+        drop(next);
+
+        // Match the receive on the old communicator, which becomes reusable.
+        if rank == sender {
+            let cache = grid.cache.borrow();
+            cache.idle[full][&number]
+                .process_at_rank(0)
+                .send_with_tag(&OLD, TAG);
+        }
+        if let Some(request) = retained {
+            assert_eq!(wait(request), [OLD]);
+        }
+        let again = grid.prepare_full_pipelines(1).unwrap();
+        assert_eq!(again[0].lease.number, number, "released on completion");
+    }
+
+    // The panic is over when the last request completes.
+    let comm = grid.prepare_full_pipelines(1).unwrap().pop().unwrap();
+    let number = comm.lease.number;
+    let receive = comm.receive(rank, TAG, vec![0_u64]).unwrap();
+    let send = comm.send(rank, TAG, vec![OLD]).unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _comm = comm;
+        panic!("injected panic");
+    }));
+    assert!(outcome.is_err());
+    wait(send);
+    assert_eq!(wait(receive), [OLD]);
+    assert!(!grid.cache.borrow().idle[full].contains_key(&number));
 }
 
 #[cfg(test)]
@@ -575,25 +658,50 @@ unsafe fn test_errhandler(comm: ffi::MPI_Comm) -> ffi::MPI_Errhandler {
     }
 }
 
-/// Coordinator-local communicator stored in a Flow chain.
-///
-/// Dropping it returns it to its [`Grid`] for reuse; see [`Grid::pipelines`].
-pub struct Communicator<'mpi> {
+/// A duplicate in use. It is shared by its [`Communicator`] and the unfinished
+/// [`Request`]s started on it; the last of them returns it to the cache, so an
+/// active operation can never match the traffic of the next user.
+struct Lease {
     /// Present until dropped.
     comm: Option<SimpleCommunicator>,
-    tag_ub: i32,
     direction: Direction,
     number: usize,
+    /// Free the duplicate instead of returning it.
+    discard: Cell<bool>,
     cache: Rc<RefCell<Cache>>,
+}
+
+impl Lease {
+    fn comm(&self) -> &SimpleCommunicator {
+        self.comm.as_ref().expect("present until dropped")
+    }
+}
+
+/// Coordinator-local communicator stored in a Flow chain.
+///
+/// Its [`Grid`] reuses it once it is dropped and all requests started on it
+/// have completed; see [`Grid::pipelines`].
+pub struct Communicator<'mpi> {
+    lease: Rc<Lease>,
+    tag_ub: i32,
     _universe: &'mpi Universe,
 }
 
 impl Drop for Communicator<'_> {
     fn drop(&mut self) {
         // A cancelled run can leave messages or collectives unmatched, which
-        // the next user of the communicator would receive.
+        // the next user of the communicator would receive. Record it here: a
+        // request may release the lease after the panic has been caught.
+        if std::thread::panicking() {
+            self.lease.discard.set(true);
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
         if self.number < Cache::LIMIT
-            && !std::thread::panicking()
+            && !self.discard.get()
             && let Some(comm) = self.comm.take()
         {
             self.cache.borrow_mut().idle[self.direction as usize].insert(self.number, comm);
@@ -613,6 +721,8 @@ pub struct Request<'mpi, T> {
     raw: ffi::MPI_Request,
     buffers: *mut (Vec<T>, Vec<T>),
     complete: bool,
+    /// Keeps the communicator from being reused until the operation completes.
+    lease: Option<Rc<Lease>>,
     _local: PhantomData<(&'mpi Universe, Rc<()>)>,
 }
 
@@ -625,7 +735,10 @@ impl<T> Pending for Request<'_, T> {
                 unsafe { ffi::MPI_Test(&mut self.raw, &mut flag, ffi::RSMPI_STATUS_IGNORE_fn()) },
                 "MPI_Test",
             )?;
-            self.complete = flag != 0;
+            if flag != 0 {
+                self.complete = true;
+                self.lease = None;
+            }
         }
         Ok(self.complete)
     }
@@ -664,7 +777,7 @@ impl<T> Drop for Request<'_, T> {
 
 impl<'mpi> Communicator<'mpi> {
     fn comm(&self) -> &SimpleCommunicator {
-        self.comm.as_ref().expect("present until dropped")
+        self.lease.comm()
     }
 
     fn start<T: Scalar>(
@@ -689,11 +802,17 @@ impl<'mpi> Communicator<'mpi> {
         // not deallocate memory potentially handed to the MPI implementation.
         let buffers = Box::into_raw(Box::new((first, second)));
         let mut raw = ffi::RSMPI_REQUEST_NULL_fn();
-        check(initiate(a, b, count, datatype, &mut raw), call)?;
+        let started = check(initiate(a, b, count, datatype, &mut raw), call);
+        if started.is_err() {
+            // The peers' operations may stay unmatched.
+            self.lease.discard.set(true);
+        }
+        started?;
         Ok(Request {
             raw,
             buffers,
             complete: false,
+            lease: Some(self.lease.clone()),
             _local: PhantomData,
         })
     }
