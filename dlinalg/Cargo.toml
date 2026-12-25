@@ -44,6 +44,11 @@ name = "mpi_band_to_tridiag"
 harness = false
 required-features = ["mpi"]
 
+[[test]]
+name = "mpi_back_transformation"
+harness = false
+required-features = ["mpi"]
+
 [[bench]]
 name = "band_to_tridiag"
 harness = false

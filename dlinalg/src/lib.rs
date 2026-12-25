@@ -33,6 +33,16 @@ mod band_to_tridiag;
 pub use band_to_tridiag::{BulgeBlocks, Real, TridiagScalar, Tridiagonal, band_to_tridiagonal};
 
 #[cfg(feature = "mpi")]
+mod bt_band_to_tridiag;
+#[cfg(feature = "mpi")]
+pub use bt_band_to_tridiag::bt_band_to_tridiagonal;
+
+#[cfg(feature = "mpi")]
+mod bt_reduction_to_band;
+#[cfg(feature = "mpi")]
+pub use bt_reduction_to_band::bt_reduction_to_band;
+
+#[cfg(feature = "mpi")]
 mod tile_tasks;
 
 #[cfg(feature = "mpi")]

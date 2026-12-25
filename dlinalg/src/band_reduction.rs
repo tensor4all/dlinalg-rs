@@ -137,19 +137,19 @@ pub struct BandReduction<T> {
 
 /// The part of one local tile inside the trailing matrix (or the panel).
 #[derive(Clone, Copy)]
-struct Sub {
+pub(crate) struct Sub {
     /// Global tile index in the whole matrix.
-    global: usize,
+    pub(crate) global: usize,
     /// Local tile index in the whole matrix.
-    local: usize,
+    pub(crate) local: usize,
     /// First element of the part inside the tile.
-    offset: usize,
+    pub(crate) offset: usize,
     /// Number of elements of the part.
-    len: usize,
+    pub(crate) len: usize,
 }
 
 /// The local tiles of `axis` at or after element `start`.
-fn subs(axis: Axis, rank: usize, tile: usize, start: usize) -> Vec<Sub> {
+pub(crate) fn subs(axis: Axis, rank: usize, tile: usize, start: usize) -> Vec<Sub> {
     (start / tile..axis.tiles())
         .filter(|&g| axis.tile_owner(g) == Some(rank))
         .map(|g| {
@@ -166,7 +166,8 @@ fn subs(axis: Axis, rank: usize, tile: usize, start: usize) -> Vec<Sub> {
 }
 
 type ATile<'env, T> = Data<Tile<'env, T>>;
-type Buffer<T> = Data<Vec<T>>;
+/// A registered column-major buffer.
+pub(crate) type Buffer<T> = Data<Vec<T>>;
 /// A window of a matrix tile: the tile, its first row and column, and its shape.
 #[derive(Clone)]
 struct Window<'env, T> {
@@ -588,7 +589,7 @@ fn copy_reflectors<'env, T: BandScalar>(
 }
 
 /// Broadcast `data` of `len` elements from `root`; other ranks receive into it.
-fn broadcast<'env, T: BandScalar>(
+pub(crate) fn broadcast<'env, T: BandScalar>(
     f: &mut Flow<'_, 'env>,
     chain: &Chain<Communicator<'env>>,
     root: usize,
