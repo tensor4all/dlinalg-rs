@@ -556,8 +556,8 @@ fn main() {
         .acquire_timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap();
-    check::<f32>(&world, &grid, &pool, false);
+    check::<f32>(&world, &grid, &pool, true);
     check::<f64>(&world, &grid, &pool, true);
-    check::<Complex32>(&world, &grid, &pool, false);
+    check::<Complex32>(&world, &grid, &pool, true);
     check::<Complex64>(&world, &grid, &pool, true);
 }

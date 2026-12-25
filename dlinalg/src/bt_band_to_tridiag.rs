@@ -93,9 +93,10 @@ fn blocks(n: usize, band: usize, complex: bool) -> Vec<(usize, Block)> {
             let k = (first..sweeps.min(first + band))
                 .take_while(|&sweep| step < steps(n, band, sweep))
                 .count();
-            if k > 0 {
-                blocks.push((epoch, Block { group, step, k }));
+            if k == 0 {
+                break;
             }
+            blocks.push((epoch, Block { group, step, k }));
         }
     }
     blocks
