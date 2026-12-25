@@ -33,6 +33,11 @@ mod band_to_tridiag;
 pub use band_to_tridiag::{BulgeBlocks, Real, TridiagScalar, Tridiagonal, band_to_tridiagonal};
 
 #[cfg(feature = "mpi")]
+mod tridiag_solver;
+#[cfg(feature = "mpi")]
+pub use tridiag_solver::{EigenvectorScalar, SolverReal, TridiagonalEigen, tridiagonal_eigen};
+
+#[cfg(feature = "mpi")]
 mod tile_tasks;
 
 #[cfg(feature = "mpi")]

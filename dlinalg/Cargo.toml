@@ -10,7 +10,7 @@ license = "BSD-3-Clause"
 mpi = ["dep:rsmpi-rt", "dep:dlinalg-flow", "dep:threadteam", "colmat/linalg", "colmat/std"]
 
 [dependencies]
-colmat = { version = "0.37", default-features = false }
+colmat = { git = "https://github.com/tensor4all/colmat-rs", rev = "6e53d244fc4d04fda03d54df5a4e3dac596fc906", default-features = false }
 threadteam = { version = "0.7.4", optional = true }
 rsmpi-rt = { version = "0.9", optional = true, default-features = false, features = ["mpi-sys-backend", "complex"] }
 dlinalg-flow = { path = "../dlinalg-flow", optional = true }
