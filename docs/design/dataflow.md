@@ -86,6 +86,7 @@ In divide and conquer, the size of the matrix product is known only after deflat
 - It declares **inputs**, whose values it waits for, and a **scope**: the data and chains its children may use.
 - A chain in the scope is held until every descendant has finished.
 - The coordinator calls the closure once the inputs and preceding conflicting accesses to the scope have finished (for a chain: preceding communication tasks have started). Children take the reserved position in every access order. The executor releases children when the closure returns, so its input guards cannot conflict with child writes, and holds the enclosing reservation until every descendant finishes.
+- Expansions holding the same chain exclusively therefore do not overlap. Divide and conquer gives independent merges different chains.
 - A child using anything outside the scope is a programming error and is rejected.
 - An expansion may contain expansions but no gangs (see rule G2).
 
@@ -138,6 +139,7 @@ The **program order** is the order of submission, with the children of an expans
 - Accesses to one datum follow program order. Consecutive reads may overlap.
 - Results are therefore independent of thread timing if the kernels are deterministic.
 - **Gangs are an exception to thread-count independence.** Their members form partial sums or products, so rounding depends on how the work is divided. A gang that needs identical results for every thread count must divide its work into a number of parts fixed by the problem size, not by `width`.
+- The rank-one gang of divide and conquer divides its work by local tile columns and combines partial products in their order, so its results do not depend on the number of workers.
 - Reduction results also depend on the MPI library. MPI recommends, but does not require, the same result for the same arguments and ranks.
 
 So "bitwise equal in serial and parallel mode" is required of Cholesky, which has no gang, and of gangs with a fixed division. It is not required of the full eigensolver.

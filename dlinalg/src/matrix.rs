@@ -78,6 +78,16 @@ impl<'a, T> MatrixMut<'a, T> {
         }
     }
 
+    /// Wrap the local elements of a matrix of the same distribution.
+    #[cfg(feature = "mpi")]
+    pub(crate) fn from_local(distribution: Distribution, local: MatMut<'a, T>) -> Self {
+        assert_eq!((local.nrows(), local.ncols()), distribution.local_shape());
+        Self {
+            distribution,
+            local,
+        }
+    }
+
     /// Distribution of the visible rectangle.
     pub fn distribution(&self) -> Distribution {
         self.distribution

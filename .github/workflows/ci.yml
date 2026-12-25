@@ -87,6 +87,12 @@ jobs:
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout --kill-after=5s 60s ${{ matrix.launcher }} -n $ranks" \
               cargo test --locked -p dlinalg --features mpi --test mpi_band_to_tridiag --profile ci
           done
+      - name: Tridiagonal divide and conquer on 1x1, 2x2 and 2x3 grids
+        run: |
+          for ranks in 1 4 6; do
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout --kill-after=5s 60s ${{ matrix.launcher }} -n $ranks" \
+              cargo test --locked -p dlinalg --features mpi --test mpi_tridiag_solver --profile ci
+          done
       - name: Back transformations on 1x1, 2x2 and 2x3 grids
         run: |
           for ranks in 1 4 6; do
