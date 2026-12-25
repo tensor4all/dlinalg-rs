@@ -318,7 +318,9 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, concurrent: &mut Exe
     }
     let large = case(48, 4, 4, 0, last);
     positive_definite::<T>(grid, exec, large);
-    lookahead::<T>(grid, concurrent, case(144, 12, 12, 0, last));
+    // Kernels must outlast the submission of a step. With smaller tiles, idle
+    // workers can finish all updates of a step before the next panel exists.
+    lookahead::<T>(grid, concurrent, case(480, 40, 40, 0, last));
     indefinite::<T>(grid, exec, case(13, 3, 3, 0, last));
 }
 

@@ -6,9 +6,9 @@
 #SBATCH --exclusive
 #SBATCH -t 00:05:00
 #
-# Single-cell Slurm runner for dlinalg-flow empty-task measurement on evo2.
-# Runs a prebuilt binary staged from evo; never builds on evo2 and never mutates
-# host settings (governor, boost, kernel).
+# Single-cell Slurm runner for dlinalg-flow empty-task measurement.
+# Runs a prebuilt binary without building or changing host settings
+# (governor, boost, kernel).
 
 set -euo pipefail
 
