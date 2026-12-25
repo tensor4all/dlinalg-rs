@@ -6,9 +6,9 @@
 #SBATCH --exclusive
 #SBATCH -t 00:05:00
 #
-# Single-cell Slurm runner for dlinalg-flow empty-task measurement on evo2.
-# Runs a prebuilt binary staged from evo; never builds on evo2 and never mutates
-# host settings (governor, boost, kernel).
+# Single-cell Slurm runner for dlinalg-flow empty-task measurement.
+# Runs a prebuilt binary without building or changing host settings
+# (governor, boost, kernel).
 
 set -euo pipefail
 
@@ -23,7 +23,7 @@ for var in \
     CELL_NAME CELL_DIR BINARY_PATH EXPECTED_SHA256 \
     BENCH_MODE BENCH_KIND BENCH_THREADS BENCH_TASKS BENCH_WARMUP BENCH_REPEATS BENCH_SEED BENCH_LIVE_LIMIT \
     MEASURED_CPUS OBSERVER_CPUS \
-    EXPECTED_HOSTNAME EXPECTED_NPROC EXPECTED_SMT_ACTIVE \
+    EXPECTED_NPROC EXPECTED_SMT_ACTIVE \
     EXPECTED_SCALING_DRIVER EXPECTED_GOVERNOR EXPECTED_BOOST EXPECTED_MAX_FREQ_KHZ MIN_FREQ_KHZ; do
     [[ -n "${!var:-}" ]] || die "missing required environment variable: $var"
 done
@@ -89,7 +89,7 @@ for pol in policies:
     max_freqs[name] = read_text(f"{pol}/scaling_max_freq")
     cur_freqs[name] = read_text(f"{pol}/scaling_cur_freq")
 
-expected_hostname = os.environ["EXPECTED_HOSTNAME"]
+expected_hostname = os.environ.get("EXPECTED_HOSTNAME")
 expected_nproc = int(os.environ["EXPECTED_NPROC"])
 expected_smt = os.environ["EXPECTED_SMT_ACTIVE"]
 expected_driver = os.environ["EXPECTED_SCALING_DRIVER"]
@@ -99,7 +99,7 @@ expected_max_freq = os.environ["EXPECTED_MAX_FREQ_KHZ"]
 min_freq_khz = int(os.environ["MIN_FREQ_KHZ"])
 
 failures = []
-if hostname != expected_hostname:
+if expected_hostname and hostname != expected_hostname:
     failures.append(f"hostname={hostname} != {expected_hostname}")
 if nproc != expected_nproc:
     failures.append(f"nproc={nproc} != {expected_nproc}")

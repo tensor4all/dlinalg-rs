@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Prebuilt single-cell Slurm submitter for dlinalg-flow empty-task benchmarks.
 
-Runs from evo, stages a prebuilt bench binary (built on evo, never on evo2) and
-campaign inputs onto evo2, performs dry-run / link preflight checks, submits
-EXACTLY ONE cell via `ssh evo2 'sbatch -p perf --exclusive ...'`, waits natively
-with `sbatch --wait` (no polling loops), and copies raw rows back to
-`~/work/dlinalg-empty-task/` on evo after the cell finishes.
+Stages a prebuilt bench binary and campaign inputs on the Slurm host,
+performs dry-run / link preflight checks, submits EXACTLY ONE cell via SSH,
+waits natively with `sbatch --wait` (no polling loops), and copies raw rows
+back to local `~/work/dlinalg-empty-task/` after the cell finishes.
 """
 
 from __future__ import annotations
@@ -73,7 +72,7 @@ def check_not_in_slot(path: pathlib.Path) -> None:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Submit one prebuilt dlinalg-flow empty-task cell to evo2 Slurm."
+        description="Submit one prebuilt dlinalg-flow empty-task cell to Slurm."
     )
     ap.add_argument(
         "--cell",
@@ -84,7 +83,7 @@ def parse_args() -> argparse.Namespace:
         "--prebuilt",
         required=True,
         type=pathlib.Path,
-        help="Path to the prebuilt empty_task binary built on evo (no build on evo2).",
+        help="Path to the prebuilt empty_task binary (no build on the Slurm host).",
     )
     ap.add_argument(
         "--campaign",
@@ -96,7 +95,7 @@ def parse_args() -> argparse.Namespace:
         "--out-dir",
         type=pathlib.Path,
         default=DEFAULT_OUT_DIR,
-        help=f"Local raw-row storage root on evo (default: {DEFAULT_OUT_DIR}).",
+        help=f"Local raw-row storage root (default: {DEFAULT_OUT_DIR}).",
     )
     ap.add_argument(
         "--run-id",
@@ -157,7 +156,8 @@ def main() -> int:
         + f"-{repo_meta['commit'][:8]}"
     )
 
-    ssh_host = profile["ssh_host"]
+    ssh_host = os.environ.get("DLINALG_SSH_HOST") or profile.get("ssh_host") or "localhost"
+    hostname_short = os.environ.get("DLINALG_HOSTNAME_SHORT", profile.get("hostname_short")) or ""
     # Step 1: verify SSH route and remote Slurm versions.
     route_out = run_cmd(
         ["ssh", ssh_host, "hostname -s; sbatch --version; srun --version; printf '%s\n' \"$HOME\""]
@@ -165,17 +165,15 @@ def main() -> int:
     if len(route_out) < 4:
         die(f"unexpected ssh route response from {ssh_host}: {route_out!r}")
     remote_host, sbatch_ver, srun_ver, remote_home = route_out[:4]
-    if remote_host != profile["hostname_short"]:
-        die(
-            f"remote host mismatch: expected {profile['hostname_short']}, got {remote_host}"
-        )
+    if hostname_short and remote_host != hostname_short:
+        die(f"remote host mismatch: expected {hostname_short}, got {remote_host}")
 
     # Check perf partition availability.
     sinfo_out = run_cmd(
         ["ssh", ssh_host, "sinfo -p perf -h -o '%P %a %l %D %t %N %c %m'"]
     ).stdout.strip()
     if not sinfo_out:
-        die("Slurm partition 'perf' not available on evo2")
+        die(f"Slurm partition 'perf' not available on {ssh_host}")
 
     # Resolve remote and local run paths.
     remote_stage_root = pathlib.PurePosixPath(remote_home) / "work" / "dlinalg-empty-task"
@@ -187,7 +185,7 @@ def main() -> int:
 
     local_cell_dir = out_root / run_id / args.cell
 
-    # Stage prebuilt binary and inputs to evo2 so every path in the sbatch line exists
+    # Stage prebuilt binary and inputs to the Slurm host so every path in the sbatch line exists
     # and can be SHA-256 + link-preflight verified on the target host.
     run_cmd(["ssh", ssh_host, f"mkdir -p {shlex.quote(str(remote_cell_dir))}"])
     run_cmd(
@@ -216,7 +214,7 @@ def main() -> int:
         ]
     )
 
-    # Verify staged SHA-256 and run link preflight (`ldd`) + `bash -n` on evo2.
+    # Verify staged SHA-256 and run link preflight (`ldd`) + `bash -n` on the Slurm host.
     remote_sha = run_cmd(
         ["ssh", ssh_host, f"sha256sum {shlex.quote(str(remote_bin))}"]
     ).stdout.split()[0]
@@ -243,7 +241,7 @@ def main() -> int:
         "BENCH_LIVE_LIMIT": str(meas["live_limit"]),
         "MEASURED_CPUS": str(cell["measured_cpus"]),
         "OBSERVER_CPUS": str(cell["observer_cpus"]),
-        "EXPECTED_HOSTNAME": str(profile["hostname_short"]),
+        "EXPECTED_HOSTNAME": hostname_short,
         "EXPECTED_NPROC": str(profile["expected_nproc"]),
         "EXPECTED_SMT_ACTIVE": str(profile["expected_smt_active"]),
         "EXPECTED_SCALING_DRIVER": str(profile["expected_scaling_driver"]),
@@ -329,7 +327,7 @@ def main() -> int:
         ["ssh", ssh_host, f"scontrol show job {shlex.quote(job_id)}"], check=False
     )
 
-    # Copy raw rows and logs back to evo only after the cell finishes.
+    # Copy raw rows and logs back locally only after the cell finishes.
     local_cell_dir.mkdir(parents=True, exist_ok=True)
     (local_cell_dir / "slurm_job_state.txt").write_text(scontrol_proc.stdout)
     (local_cell_dir / "submit_meta.json").write_text(

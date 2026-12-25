@@ -1,8 +1,10 @@
 schema_version: 1
 campaign: dlinalg-gang-request
 description: >-
-  Delay of a gang member's request to the coordinator on evo2. Run with
+  Delay of a gang member's request to the coordinator. Run with
   benchmarks/empty-task/submit.py --campaign; "tasks" counts requests.
+  Set DLINALG_SSH_HOST for the Slurm SSH target (default: localhost) and,
+  optionally, DLINALG_HOSTNAME_SHORT to check the short hostname.
 
 bench:
   package: dlinalg-flow
@@ -20,9 +22,7 @@ measurement:
   live_limit: none
 
 host_profile:
-  name: evo2-zen5-16c-smt-off
-  ssh_host: evo2
-  hostname_short: EVO-X2
+  name: zen5-16c-smt-off
   expected_cpu_regex: 'Ryzen AI MAX\+ 395'
   expected_nproc: 16
   expected_smt_active: "0"
@@ -45,8 +45,8 @@ slurm:
   time_limit: "00:05:00"
 
 storage:
-  evo_raw_root: "$HOME/work/dlinalg-empty-task"
-  evo2_stage_root: "$HOME/work/dlinalg-empty-task"
+  local_raw_root: "$HOME/work/dlinalg-empty-task"
+  remote_stage_root: "$HOME/work/dlinalg-empty-task"
 
 cells:
   gang-2t:

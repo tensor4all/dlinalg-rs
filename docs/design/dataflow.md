@@ -258,7 +258,7 @@ First version: one lock protects the dependency state and three ready lanes: exp
 
 Each phase uses small fixed-seed cases and exact checks where section 5 allows it.
 
-Empty-task timing was measured at `fc64705d` ([PR #18 timing comment](https://github.com/tensor4all/dlinalg-rs/pull/18#issuecomment-8001848403), jobs 1740–1747). Each cell ran 100,000 empty tasks with seed 42, one untimed warmup and five timed repeats. The host was EVO-X2 (Ryzen AI MAX+ 395, `nproc=16`, SMT off, `performance` governor, `boost=0`). The binary was built on `evo` and run on `evo2` with `sbatch -p perf --exclusive`, one cell per job.
+Empty-task timing was measured at `fc64705d` ([PR #18 timing comment](https://github.com/tensor4all/dlinalg-rs/pull/18#issuecomment-8001848403), jobs 1740–1747). Each cell ran 100,000 empty tasks with seed 42, one untimed warmup and five timed repeats. The measurement host was a Ryzen AI MAX+ 395 (`nproc=16`, SMT off, `performance` governor, `boost=0`). The binary was built on a separate host and run with `sbatch -p perf --exclusive`, one cell per job.
 
 | Cell | Median (ns/task) |
 |---|---:|
@@ -273,7 +273,7 @@ Empty-task timing was measured at `fc64705d` ([PR #18 timing comment](https://gi
 
 The [second campaign](https://github.com/tensor4all/dlinalg-rs/pull/18#issuecomment-8002484254) (jobs 1749–1756) repeated the measurement at the same commit and agreed within 0.2–3.3% per cell. Empty-task cost rises with thread count due to coordinator hand-off, and expansions cost about 2.3–2.8× as much as normal tasks at the same thread count, except at four threads where they cost about 3.1× as much.
 
-Gang-request timing was measured at `328a3f8` on evo2 (`EVO-X2`, `nproc=16`, maximum frequency 3000 MHz, SMT off, `performance` governor, `boost=0`). Each cell ran 100,000 requests with seed 42, one untimed warmup and five timed repeats. Observer CPUs were 8–15.
+Gang-request timing was measured at `328a3f8` on a 16-core Zen5 host (Ryzen AI MAX+ 395), SMT off, performance governor, boost 0, maximum frequency 3000 MHz. Each cell ran 100,000 requests with seed 42, one untimed warmup and five timed repeats. Observer CPUs were 8–15.
 
 | Cell | Slurm job | Measured CPUs | Gang width | Median start (ns/request) | Median round trip (ns/request) |
 |---|---:|---|---:|---:|---:|
