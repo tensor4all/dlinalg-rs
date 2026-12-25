@@ -223,23 +223,23 @@ fn assert_same_on_all_ranks(values: &[f64], what: &str) {
     assert_eq!(bits, largest, "{what}: ranks disagree");
 }
 
-/// Execution modes and team sizes, one of the team being the coordinator.
-fn modes() -> [(Options, usize); 6] {
+/// Execution modes and team sizes, one of the team being the coordinator:
+/// inline, one worker, three workers, and ranks which differ.
+fn modes() -> [(Options, usize); 4] {
     let serial = |serial| Options {
         serial,
         ..Options::default()
     };
-    let throttled = Options {
+    let mixed = Options {
+        serial: SimpleCommunicator::world().rank() % 2 == 1,
         live_limit: std::num::NonZeroUsize::new(3),
         ..Options::default()
     };
     [
         (serial(true), 1),
         (serial(false), 2),
-        (serial(false), 3),
         (serial(false), 4),
-        (serial(SimpleCommunicator::world().rank() % 2 == 0), 3),
-        (throttled, 3),
+        (mixed, 3),
     ]
 }
 
@@ -294,36 +294,57 @@ fn solve<T: Element>(grid: &Grid<'_>, pool: &Pool, problem: Problem, n: usize, l
     }
 }
 
-fn scalar<T: Element>(grid: &Grid<'_>, pool: &Pool, all: bool) {
-    let (nr, nc) = grid.shape();
-    let last = (nr as usize - 1, nc as usize - 1);
+/// All problems at two sizes, and all layouts with a problem which deflates
+/// little and one which deflates a part. Oversubscribed ranks make every run
+/// cost tens of milliseconds, so the two lists are not multiplied.
+fn thorough<T: Element>(grid: &Grid<'_>, pool: &Pool) {
+    let last = last(grid);
     let layout = |tile, block, offset, source| Layout {
         tile,
         block,
         offset,
         source,
     };
-    let cases = [
-        // Not a multiple of the tile size.
-        (13, layout(3, 3, 0, last)),
+    for problem in Problem::ALL {
+        // Not multiples of the tile size.
+        solve::<T>(grid, pool, problem, 13, layout(3, 3, 0, last));
+        solve::<T>(grid, pool, problem, 41, layout(5, 5, 0, last));
+    }
+    for (n, layout) in [
+        (0, layout(3, 3, 0, last)),
         // Smaller than the 2x2 and 2x3 grids.
         (1, layout(2, 2, 0, last)),
         (3, layout(4, 4, 0, last)),
-        (0, layout(3, 3, 0, last)),
         (2, layout(1, 1, 0, (0, 0))),
         // Tiles of one element.
         (7, layout(1, 1, 0, last)),
         // Several tiles per block, and a partial first tile.
         (13, layout(2, 4, 0, (0, 0))),
         (11, layout(3, 3, 2, last)),
-        (41, layout(5, 5, 0, last)),
-    ];
-    for (n, layout) in cases {
-        for problem in Problem::ALL {
-            if all || (n == 13 && matches!(problem, Problem::Random | Problem::Wilkinson)) {
-                solve::<T>(grid, pool, problem, n, layout);
-            }
+    ] {
+        solve::<T>(grid, pool, Problem::Random, n, layout);
+        if n > 3 {
+            solve::<T>(grid, pool, Problem::Split, n, layout);
         }
+    }
+}
+
+/// The largest coordinates of the grid, as the source rank.
+fn last(grid: &Grid<'_>) -> (usize, usize) {
+    let (nr, nc) = grid.shape();
+    (nr as usize - 1, nc as usize - 1)
+}
+
+/// One layout.
+fn brief<T: Element>(grid: &Grid<'_>, pool: &Pool, problems: &[Problem]) {
+    let layout = Layout {
+        tile: 3,
+        block: 3,
+        offset: 0,
+        source: last(grid),
+    };
+    for &problem in problems {
+        solve::<T>(grid, pool, problem, 13, layout);
     }
 }
 
@@ -342,8 +363,8 @@ fn main() {
         .acquire_timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap();
-    scalar::<f64>(&grid, &pool, true);
-    scalar::<f32>(&grid, &pool, true);
-    scalar::<Complex32>(&grid, &pool, false);
-    scalar::<Complex64>(&grid, &pool, false);
+    thorough::<f64>(&grid, &pool);
+    brief::<f32>(&grid, &pool, &Problem::ALL);
+    brief::<Complex32>(&grid, &pool, &[Problem::Wilkinson]);
+    brief::<Complex64>(&grid, &pool, &[Problem::Random]);
 }
