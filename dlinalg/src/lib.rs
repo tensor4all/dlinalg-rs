@@ -18,6 +18,11 @@ mod cholesky;
 pub use cholesky::{CholeskyReport, CholeskyScalar, cholesky};
 
 #[cfg(feature = "mpi")]
+mod multiplication;
+#[cfg(feature = "mpi")]
+pub use multiplication::{ProductScalar, gemm, gemm_adjoint_left, gemm_hermitian, scale_columns};
+
+#[cfg(feature = "mpi")]
 mod gen_to_std;
 #[cfg(feature = "mpi")]
 pub use gen_to_std::gen_to_std;

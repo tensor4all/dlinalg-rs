@@ -181,7 +181,7 @@ fn subtract_and_solve<T: ComplexField>(l: MatRef<'_, T>, sum: MatRef<'_, T>, mut
 }
 
 /// Sum a tile over its process column, onto `root`.
-fn reduce<'env, T: Scalar + Send + Sync + 'env>(
+pub(crate) fn reduce<'env, T: Scalar + Send + Sync + 'env>(
     f: &mut Flow<'_, 'env>,
     pipelines: &Pipelines<'env>,
     root: i32,
