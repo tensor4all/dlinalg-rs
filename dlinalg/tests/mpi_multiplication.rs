@@ -574,6 +574,8 @@ fn sphaira<T: Element>(
     layout: Layout,
 ) {
     // A nearly singular Hermitian positive definite overlap matrix S = Q Lambda Q^H.
+    // The m retained eigenvalues are well separated by a gap from the tiny
+    // discarded ones, keeping X = U Lambda^(-1/2) well conditioned.
     let mut q = vec![Complex64::default(); n * n];
     for j in 0..n {
         let mut v: Vec<Complex64> = (0..n)
@@ -596,7 +598,13 @@ fn sphaira<T: Element>(
         }
     }
     let eigenvalues: Vec<f64> = (0..n)
-        .map(|j| 10_f64.powf(-12.0 * j as f64 / (n - 1).max(1) as f64))
+        .map(|j| {
+            if j < m {
+                10_f64.powf(-1.5 * j as f64 / (m - 1).max(1) as f64)
+            } else {
+                10_f64.powf(-6.0 - 6.0 * (j - m) as f64 / (n - m - 1).max(1) as f64)
+            }
+        })
         .collect();
     let mut s_dense = vec![Complex64::default(); n * n];
     for j in 0..n {
@@ -710,14 +718,19 @@ fn sphaira<T: Element>(
     let d_full = Mat::<T>::from_fn(m, k, |i, j| hp_vectors[(i, j)]);
 
     // Step 4: C = X D.
+    let dense_x = Dense::from_fn(n, m, |i, j| {
+        let v = u_dense(i, j).wide();
+        let f = T::wide_real(factors[j]);
+        v * f
+    });
     let dist_d = distribution(grid, m, k, layout);
     let d_local = local_dense(dist_d, &d_full);
     let dist_c = distribution(grid, n, k, layout);
     let c_local: Vec<T> =
         vec![T::new(f64::NAN, f64::NAN); dist_c.local_shape().0 * dist_c.local_shape().1];
+    let mut c_used = c_local.clone();
     {
         let mut d_used = d_local.clone();
-        let mut c_used = c_local.clone();
         let mut mx = MatrixMut::from_scalapack(dist_u, &mut x_used, ld_u);
         let mut md = MatrixMut::from_scalapack(dist_d, &mut d_used, dist_d.local_shape().0.max(1));
         let mut mc = MatrixMut::from_scalapack(dist_c, &mut c_used, dist_c.local_shape().0.max(1));
@@ -733,6 +746,14 @@ fn sphaira<T: Element>(
         );
         assert_stats(stats, options, "sphaira X D");
     }
+    let dense_d = Dense::from_fn(m, k, |i, j| d_full[(i, j)].wide());
+    let c = gather(dist_c, &c_used, |_, _| true);
+    c.check(
+        &dense_x.mul(&dense_d),
+        n.max(m).max(k),
+        T::EPS,
+        "sphaira X D",
+    );
 
     // Check X^H S X = I.
     let dist_sx = distribution(grid, n, m, layout);
@@ -784,11 +805,6 @@ fn sphaira<T: Element>(
     g.check(&identity, n, T::EPS, "X^H S X = I");
 
     // Eigenvalues against a dense calculation of X^H (H X).
-    let dense_x = Dense::from_fn(n, m, |i, j| {
-        let v = u_dense(i, j).wide();
-        let f = T::wide_real(factors[j]);
-        v * f
-    });
     let dense_hp = dense_x.adjoint().mul(&dense_h).mul(&dense_x);
     let dense_hp_t = Mat::<T>::from_fn(m, m, |i, j| {
         let v = dense_hp.at(i, j);
@@ -806,7 +822,13 @@ fn sphaira<T: Element>(
     }
 }
 
-fn check_gemm_submatrix<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, layout: Layout) {
+fn check_gemm_submatrix<T: Element>(
+    grid: &Grid<'_>,
+    exec: &mut Exec<'_>,
+    layout: Layout,
+    beta: (f64, f64),
+    nan_c: bool,
+) {
     // Submatrices of larger parent matrices, with nonzero offsets.
     let (pa_m, pa_k, pb_k, pb_n, pc_m, pc_n) = (11, 10, 10, 9, 11, 9);
     let (a_rows, a_cols) = (1..8, 2..7);
@@ -821,14 +843,20 @@ fn check_gemm_submatrix<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, layout
     let dpc = distribution(grid, pc_m, pc_n, layout);
     let a: Vec<T> = local(dpa, a_entry);
     let b: Vec<T> = local(dpb, b_entry);
-    let c: Vec<T> = local(dpc, c_entry);
+    let c: Vec<T> = local(dpc, if nan_c { |_, _| NAN } else { c_entry });
     let alpha = alpha_value::<T>();
-    let beta = T::new(0.0, 0.0);
-    let reference = dense::<T>(m, k, |i, j| a_entry(a_rows.start + i, a_cols.start + j))
+    let beta_t = beta_value::<T>(beta);
+    let (alpha_w, beta_w) = (alpha.wide(), beta_t.wide());
+    let mut reference = dense::<T>(m, k, |i, j| a_entry(a_rows.start + i, a_cols.start + j))
         .mul(&dense::<T>(k, n, |i, j| {
             b_entry(b_rows.start + i, b_cols.start + j)
         }))
-        .scale(alpha.wide());
+        .scale(alpha_w);
+    if beta_w != Complex64::new(0.0, 0.0) {
+        reference = reference.add(
+            &dense::<T>(m, n, |i, j| c_entry(c_rows.start + i, c_cols.start + j)).scale(beta_w),
+        );
+    }
     let (ld_a, ld_b, ld_c) = (
         dpa.local_shape().0.max(1),
         dpb.local_shape().0.max(1),
@@ -845,11 +873,22 @@ fn check_gemm_submatrix<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, layout
             let mut sa = ma.submatrix_mut(a_rows.clone(), a_cols.clone());
             let mut sb = mb.submatrix_mut(b_rows.clone(), b_cols.clone());
             let mut sc = mc.submatrix_mut(c_rows.clone(), c_cols.clone());
-            let stats = gemm(exec, options, grid, alpha, &mut sa, &mut sb, beta, &mut sc);
+            let stats = gemm(
+                exec, options, grid, alpha, &mut sa, &mut sb, beta_t, &mut sc,
+            );
             assert_stats(stats, options, "gemm submatrix");
         }
         assert_eq!(all_bits(&a), all_bits(&a_used), "A modified");
         assert_eq!(all_bits(&b), all_bits(&b_used), "B modified");
+        each(dpc, |idx, i, j| {
+            if !(c_rows.contains(&i) && c_cols.contains(&j)) {
+                assert_eq!(
+                    bits(c_used[idx]),
+                    bits(c[idx]),
+                    "outside submatrix modified"
+                );
+            }
+        });
         let subdata = {
             let mut mc = MatrixMut::from_scalapack(dpc, &mut c_used, ld_c);
             let sc = mc.submatrix_mut(c_rows.clone(), c_cols.clone());
@@ -904,7 +943,9 @@ fn cases<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>) {
         check_gemm::<T>(grid, exec, m, k, n, l, beta, nan_c);
     }
 
-    check_gemm_submatrix::<T>(grid, exec, three);
+    check_gemm_submatrix::<T>(grid, exec, three, beta0.0, beta0.1);
+    // beta = 1 on a submatrix whose tiles do not start at (0, 0).
+    check_gemm_submatrix::<T>(grid, exec, layout(3, 3, 1, last), beta1.0, beta1.1);
 
     // Hermitian products, A given by its lower triangle only.
     for (m, n, l, beta, nan_c) in [
