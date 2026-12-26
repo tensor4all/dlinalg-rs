@@ -114,6 +114,12 @@ jobs:
           cat drop.log
           grep -F 'dlinalg: unfinished MPI request dropped' drop.log
           ! grep -E 'unfinished request drop returned|exit status: (124|137)\)' drop.log
+      - name: Distributed matrix products on 1x1, 2x2 and 2x3 grids
+        run: |
+          for ranks in 1 4 6; do
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout --kill-after=5s 60s ${{ matrix.launcher }} -n $ranks" \
+              cargo test --locked -p dlinalg --features mpi --test mpi_multiplication --profile ci
+          done
       - name: Triangular solve and reduction to standard form on 1x1, 2x2 and 2x3 grids
         run: |
           for ranks in 1 4 6; do
