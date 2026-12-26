@@ -244,3 +244,15 @@ pub fn hermitian_eigensolver<T: EigenvectorScalar>(
         stats,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::band_size;
+
+    #[test]
+    fn band_size_picks_a_divisor_at_least_the_minimum_band() {
+        for (tile, expected) in [(200, 100), (250, 125), (256, 128), (300, 100), (301, 301)] {
+            assert_eq!(band_size(tile), expected, "tile {tile}");
+        }
+    }
+}
