@@ -171,7 +171,34 @@ pub(crate) fn validate_eigensolver_inputs(
 ///     &mut matrix_z,
 ///     0..n,
 /// )?;
-/// assert_eq!(result.eigenvalues.len(), n);
+///
+/// let eps = 100.0 * n as f64 * f64::EPSILON;
+/// assert!(result.eigenvalues.windows(2).all(|w| w[0] <= w[1]));
+/// assert!((result.eigenvalues.iter().sum::<f64>() - 10.0).abs() <= eps * 10.0);
+///
+/// let a_entry = |i: usize, j: usize| if i == j { (i + 1) as f64 } else { 0.1 };
+/// let z = matrix_z.local();
+/// let mut residual = 0.0;
+/// let mut orthogonality = 0.0;
+/// for j in 0..n {
+///     for i in 0..n {
+///         let az: f64 = (0..n).map(|k| a_entry(i, k) * z[(k, j)]).sum();
+///         residual += (az - result.eigenvalues[j] * z[(i, j)]).powi(2);
+///     }
+/// }
+/// for j in 0..n {
+///     for l in 0..n {
+///         let dot: f64 = (0..n).map(|i| z[(i, j)] * z[(i, l)]).sum();
+///         let expected = if j == l { 1.0 } else { 0.0 };
+///         orthogonality += (dot - expected).powi(2);
+///     }
+/// }
+/// let norm_a = (0..n)
+///     .flat_map(|i| (0..n).map(move |j| a_entry(i, j).powi(2)))
+///     .sum::<f64>()
+///     .sqrt();
+/// assert!(residual.sqrt() <= eps * norm_a);
+/// assert!(orthogonality.sqrt() <= eps);
 /// # Ok(())
 /// # }
 /// ```

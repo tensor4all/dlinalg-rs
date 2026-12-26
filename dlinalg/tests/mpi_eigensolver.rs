@@ -599,14 +599,14 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
 
     // A middle, non-tile-aligned column range for the standard solver.
     let range = 2..main.n - 1;
+    let what_range = format!("standard range {name} grid={:?}", grid.shape());
     let (range_values, range_z) =
         standard::<T>(grid, exec, main, Kind::Random, range.clone(), serial());
     assert_eq!(
         range_values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         std_values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-        "{what}: standard range eigenvalues differ"
+        "{what_range}: eigenvalues differ"
     );
-    let what_range = format!("standard range {name} grid={:?}", grid.shape());
     check_solution(
         main.n,
         range.clone(),
@@ -633,6 +633,7 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
     );
 
     // A middle range through the factorized generalized solver, reusing B.
+    let what_range = format!("generalized range {name} grid={:?}", grid.shape());
     let (range_values, range_z, _) = generalized_factorized::<T>(
         grid,
         exec,
@@ -646,9 +647,8 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
     assert_eq!(
         range_values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         gen_values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-        "{what}: generalized range eigenvalues differ"
+        "{what_range}: eigenvalues differ"
     );
-    let what_range = format!("generalized range {name} grid={:?}", grid.shape());
     check_solution(
         main.n,
         range.clone(),

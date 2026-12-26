@@ -194,7 +194,45 @@ fn solve_factorized<T: EigenvectorScalar>(
 ///     &mut matrix_z,
 ///     0..n,
 /// )?;
-/// assert_eq!(result.eigenvalues.len(), n);
+///
+/// let eps = 100.0 * n as f64 * f64::EPSILON;
+/// assert!(result.eigenvalues.windows(2).all(|w| w[0] <= w[1]));
+/// assert!((result.eigenvalues.iter().sum::<f64>() - 5.0).abs() <= eps * 10.0);
+///
+/// let a_entry = |i: usize, j: usize| if i == j { (i + 1) as f64 } else { 0.1 };
+/// let b_entry = |i: usize, j: usize| if i == j { 2.0 } else { 0.0 };
+/// let z = matrix_z.local();
+/// let mut residual = 0.0;
+/// let mut orthogonality = 0.0;
+/// for j in 0..n {
+///     for i in 0..n {
+///         let az: f64 = (0..n).map(|k| a_entry(i, k) * z[(k, j)]).sum();
+///         let bz: f64 = (0..n).map(|k| b_entry(i, k) * z[(k, j)]).sum();
+///         residual += (az - result.eigenvalues[j] * bz).powi(2);
+///     }
+/// }
+/// for j in 0..n {
+///     for l in 0..n {
+///         let dot: f64 = (0..n)
+///             .map(|i| {
+///                 let bz: f64 = (0..n).map(|k| b_entry(i, k) * z[(k, l)]).sum();
+///                 z[(i, j)] * bz
+///             })
+///             .sum();
+///         let expected = if j == l { 1.0 } else { 0.0 };
+///         orthogonality += (dot - expected).powi(2);
+///     }
+/// }
+/// let norm_a = (0..n)
+///     .flat_map(|i| (0..n).map(move |j| a_entry(i, j).powi(2)))
+///     .sum::<f64>()
+///     .sqrt();
+/// let norm_b = (0..n)
+///     .flat_map(|i| (0..n).map(move |j| b_entry(i, j).powi(2)))
+///     .sum::<f64>()
+///     .sqrt();
+/// assert!(residual.sqrt() <= eps * norm_a.max(norm_b));
+/// assert!(orthogonality.sqrt() <= eps);
 /// # Ok(())
 /// # }
 /// ```
@@ -248,6 +286,92 @@ pub fn hermitian_generalized_eigensolver_factorized<T: EigenvectorScalar>(
 /// Panics if the matrices are not square with square tiles meeting on the
 /// diagonal, do not start on a tile boundary, are not distributed over `grid`,
 /// or are not aligned as required, or if `columns` is out of bounds.
+///
+/// # Example
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use dlinalg::{Axis, Distribution, MatrixMut, hermitian_generalized_eigensolver, mpi::Grid};
+/// use dlinalg_flow::Options;
+/// use mpi::environment::Threading;
+/// use threadteam::{Exec, Pool};
+///
+/// let (universe, _) =
+///     mpi::initialize_with_threading(Threading::Funneled).expect("initialize MPI");
+/// let grid = Grid::new(&universe, 1, 1)?;
+/// let pool = Pool::builder().threads(2).build()?;
+/// let mut exec = Exec::new(&pool, 2)?;
+///
+/// let n = 4;
+/// let tile = 2;
+/// let axis = |ranks: usize, rank: usize| Axis::new(n, tile, tile, ranks, rank, 0, 0);
+/// let dist = Distribution {
+///     rows: axis(1, 0),
+///     cols: axis(1, 0),
+/// };
+/// let mut a = vec![0.0_f64; n * n];
+/// let mut b = vec![0.0_f64; n * n];
+/// for j in 0..n {
+///     a[j + j * n] = (j + 1) as f64;
+///     b[j + j * n] = 2.0;
+///     for i in j + 1..n {
+///         a[i + j * n] = 0.1;
+///     }
+/// }
+/// let mut z = vec![0.0_f64; n * n];
+/// let mut matrix_a = MatrixMut::from_scalapack(dist, &mut a, n);
+/// let mut matrix_b = MatrixMut::from_scalapack(dist, &mut b, n);
+/// let mut matrix_z = MatrixMut::from_scalapack(dist, &mut z, n);
+/// let result = hermitian_generalized_eigensolver(
+///     &mut exec,
+///     Options::default(),
+///     &grid,
+///     &mut matrix_a,
+///     &mut matrix_b,
+///     &mut matrix_z,
+///     0..n,
+/// )?;
+///
+/// let eps = 100.0 * n as f64 * f64::EPSILON;
+/// assert!(result.eigenvalues.windows(2).all(|w| w[0] <= w[1]));
+/// assert!((result.eigenvalues.iter().sum::<f64>() - 5.0).abs() <= eps * 10.0);
+///
+/// let a_entry = |i: usize, j: usize| if i == j { (i + 1) as f64 } else { 0.1 };
+/// let b_entry = |i: usize, j: usize| if i == j { 2.0 } else { 0.0 };
+/// let z = matrix_z.local();
+/// let mut residual = 0.0;
+/// let mut orthogonality = 0.0;
+/// for j in 0..n {
+///     for i in 0..n {
+///         let az: f64 = (0..n).map(|k| a_entry(i, k) * z[(k, j)]).sum();
+///         let bz: f64 = (0..n).map(|k| b_entry(i, k) * z[(k, j)]).sum();
+///         residual += (az - result.eigenvalues[j] * bz).powi(2);
+///     }
+/// }
+/// for j in 0..n {
+///     for l in 0..n {
+///         let dot: f64 = (0..n)
+///             .map(|i| {
+///                 let bz: f64 = (0..n).map(|k| b_entry(i, k) * z[(k, l)]).sum();
+///                 z[(i, j)] * bz
+///             })
+///             .sum();
+///         let expected = if j == l { 1.0 } else { 0.0 };
+///         orthogonality += (dot - expected).powi(2);
+///     }
+/// }
+/// let norm_a = (0..n)
+///     .flat_map(|i| (0..n).map(move |j| a_entry(i, j).powi(2)))
+///     .sum::<f64>()
+///     .sqrt();
+/// let norm_b = (0..n)
+///     .flat_map(|i| (0..n).map(move |j| b_entry(i, j).powi(2)))
+///     .sum::<f64>()
+///     .sqrt();
+/// assert!(residual.sqrt() <= eps * norm_a.max(norm_b));
+/// assert!(orthogonality.sqrt() <= eps);
+/// # Ok(())
+/// # }
+/// ```
 pub fn hermitian_generalized_eigensolver<T: EigenvectorScalar + CholeskyScalar>(
     exec: &mut Exec<'_>,
     options: Options,
