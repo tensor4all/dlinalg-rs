@@ -354,7 +354,7 @@ impl Worst {
 /// comparison between worker counts.
 fn check<T: Element>(world: &SimpleCommunicator, grid: &Grid<'_>, pool: &Pool, thorough: bool) {
     let mut cases = vec![
-        // Band width equal to the tile size, and a multiple of it.
+        // Band width equal to the tile size, or a divisor of it.
         case((16, 4, 4, 4), 4, true),
         case((19, 4, 4, 4), 4, false),
         // Band width smaller than the tile size; other column tiles.

@@ -40,6 +40,31 @@ fn blocks_cover_the_reflectors_in_order() {
     }
 }
 
+/// The epoch scan probes candidate blocks linearly in `n` at band width one.
+#[test]
+fn band_one_epoch_scan_is_linear() {
+    for complex in [false, true] {
+        let mut previous = None;
+        for n in [64, 128, 256, 512, 1024] {
+            let mut probes = 0;
+            super::blocks_with_probes(n, 1, complex, &mut probes);
+            assert!(
+                probes <= 3 * n,
+                "band 1, complex={complex}, n={n}: {probes} probes"
+            );
+            if let Some((last_n, last)) = previous {
+                // Doubling n at most doubles a linear scan; a quadratic one
+                // would quadruple it.
+                assert!(
+                    probes <= 3 * last,
+                    "band 1, complex={complex}: {last} probes at n={last_n}, {probes} at n={n}"
+                );
+            }
+            previous = Some((n, probes));
+        }
+    }
+}
+
 /// The blocks of an epoch change disjoint tiles, and a block changes the rows
 /// of its reflectors.
 #[test]

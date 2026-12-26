@@ -99,6 +99,14 @@ jobs:
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout --kill-after=5s 60s ${{ matrix.launcher }} -n $ranks" \
               cargo test --locked -p dlinalg --features mpi --test mpi_back_transformation --profile ci
           done
+      - name: Standard and generalized eigensolver on 1x1, 2x2 and 2x3 grids
+        run: |
+          for ranks in 1 4 6; do
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout --kill-after=5s 60s ${{ matrix.launcher }} -n $ranks" \
+              cargo test --locked -p dlinalg --features mpi --test mpi_eigensolver --profile ci
+          done
+      - name: Eigensolver doc test
+        run: timeout --kill-after=5s 60s cargo test --locked -p dlinalg --features mpi --doc --profile ci
       - name: Coordinated MPI pipeline setup failures
         run: |
           for ranks in 1 2 6; do

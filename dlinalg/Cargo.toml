@@ -55,6 +55,11 @@ harness = false
 required-features = ["mpi"]
 
 [[test]]
+name = "mpi_eigensolver"
+harness = false
+required-features = ["mpi"]
+
+[[test]]
 name = "mpi_multiplication"
 harness = false
 required-features = ["mpi"]
