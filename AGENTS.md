@@ -1,8 +1,18 @@
 # Project guidance
 
-Before acting, read the shared tensor4all agent rules, starting from
-`https://github.com/tensor4all/tensor4all-agent-rules/blob/main/rules/index.md`
-(fallback: `../tensor4all-agent-rules/rules/index.md`); load only the files
-relevant to the task and do not vendor them here.
+Read [REPOSITORY_RULES.md](REPOSITORY_RULES.md); it adapts the tensor4all shared
+agent rules, which apply for anything it does not cover.
 
-Read [REPOSITORY_RULES.md](REPOSITORY_RULES.md) for local requirements.
+Fetch the rules index with exactly:
+
+```sh
+gh api repos/tensor4all/tensor4all-agent-rules/contents/rules/index.md -H 'Accept: application/vnd.github.raw'
+```
+
+Read that index first and load only the files relevant to the task; do not
+vendor the rules in this repository. Offline fallback only: a checkout at
+`../tensor4all-agent-rules/rules/index.md`. If the command fails, stop and say
+so — do not carry on from memory and do not look for the rules anywhere else.
+
+Every AI-written issue, issue comment and pull request discloses the model that
+wrote it (rules/common/provenance.md).
