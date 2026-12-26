@@ -31,7 +31,7 @@ pub enum GeneralizedEigensolverError {
         /// One-based order of the first failing leading minor.
         info: usize,
     },
-    /// MPI pipeline or tag setup failed.
+    /// Band-to-tridiagonal MPI pipeline or tag setup failed.
     Fatal(Fatal),
 }
 
@@ -122,8 +122,11 @@ fn solve_factorized<T: EigenvectorScalar>(
 /// the lower triangle of `L` from [`cholesky`](crate::cholesky) and is not
 /// modified. All eigenvalues are returned in ascending order on every rank,
 /// and the eigenvectors in `columns` are written to `matrix_z`. The remaining
-/// columns of `matrix_z` are not preserved and hold the standard problem's
+/// columns of `matrix_z` are not preserved and hold the tridiagonal problem's
 /// eigenvectors after the call.
+///
+/// On return, `matrix_a` is destroyed: its lower triangle holds the band and
+/// the reflectors of the reduction to band form. `matrix_b` is not modified.
 ///
 /// The factorized `B` is reused, so repeated solves with the same `B` and
 /// different `A` do not factorize it again. Passing the result of a full
@@ -134,8 +137,9 @@ fn solve_factorized<T: EigenvectorScalar>(
 /// configured by [`Grid::flow_options`], which is applied to `options`.
 ///
 /// # Errors
-/// Returns an error if MPI pipeline or tag setup fails on this rank or a peer
-/// rank.
+/// Returns an error if the band-to-tridiagonal MPI pipeline or tag setup fails
+/// on this rank or a peer rank. Pipeline setup failures in the other stages
+/// panic, or end the job as configured by [`Grid::flow_options`].
 ///
 /// # Panics
 /// Panics if the matrices are not square with square tiles meeting on the
@@ -235,8 +239,10 @@ pub fn hermitian_generalized_eigensolver_factorized<T: EigenvectorScalar>(
 /// # Errors
 /// Returns [`GeneralizedEigensolverError::NotPositiveDefinite`] with the same
 /// `info` on all ranks if `B` is not positive definite, or
-/// [`GeneralizedEigensolverError::Fatal`] if MPI pipeline or tag setup fails
-/// on this rank or a peer rank.
+/// [`GeneralizedEigensolverError::Fatal`] if the band-to-tridiagonal MPI
+/// pipeline or tag setup fails on this rank or a peer rank. Pipeline setup
+/// failures in the other stages panic, or end the job as configured by
+/// [`Grid::flow_options`].
 ///
 /// # Panics
 /// Panics if the matrices are not square with square tiles meeting on the

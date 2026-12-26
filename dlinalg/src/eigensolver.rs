@@ -1,7 +1,8 @@
 // Copyright (c) ETH Zurich
 // All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
-// Adapted from include/dlaf/eigensolver/eigensolver/impl.h in DLA-Future at 09fe442.
+// Adapted from include/dlaf/eigensolver/eigensolver/impl.h and
+// include/dlaf/eigensolver/internal/get_band_size.h in DLA-Future at 09fe442.
 
 use std::ops::Range;
 
@@ -121,8 +122,9 @@ pub(crate) fn validate_eigensolver_inputs(
 /// configured by [`Grid::flow_options`], which is applied to `options`.
 ///
 /// # Errors
-/// Returns an error if MPI pipeline or tag setup fails on this rank or a peer
-/// rank.
+/// Returns an error if the band-to-tridiagonal MPI pipeline or tag setup fails
+/// on this rank or a peer rank. Pipeline setup failures in the other stages
+/// panic, or end the job as configured by [`Grid::flow_options`].
 ///
 /// # Panics
 /// Panics if the matrices are not square with square tiles meeting on the

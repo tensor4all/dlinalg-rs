@@ -352,7 +352,7 @@ fn generalized_full<T: Element>(
     b_kind: Kind,
     columns: Range<usize>,
     options: Options,
-) -> (Vec<f64>, Vec<Complex64>, Vec<T>, usize, Distribution) {
+) -> (Vec<f64>, Vec<Complex64>, Vec<T>, usize) {
     let dist = distribution(grid, case);
     let (rows, _) = dist.local_shape();
     let ld = rows.max(1);
@@ -380,7 +380,7 @@ fn generalized_full<T: Element>(
         .map(|&x| T::wide_real(x))
         .collect();
     let z_dense = gather(&SimpleCommunicator::world(), dist, &z, ld);
-    (values, z_dense, b, ld, dist)
+    (values, z_dense, b, ld)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -446,12 +446,6 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
         block: 2,
         source: last,
     };
-    let extra = Case {
-        n: 7,
-        tile: 3,
-        block: 3,
-        source: last,
-    };
     let name = std::any::type_name::<T>();
 
     // Standard random Hermitian, full spectrum.
@@ -488,12 +482,12 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
     check_colmat(small.n, &small_a, None, &values, T::EPS, &what);
 
     // Degenerate standard spectrum.
-    let identity = dense::<T>(Kind::Identity, extra.n);
-    let (values, z) = standard::<T>(grid, exec, extra, Kind::Identity, 0..extra.n, serial());
+    let identity = dense::<T>(Kind::Identity, main.n);
+    let (values, z) = standard::<T>(grid, exec, main, Kind::Identity, 0..main.n, serial());
     let what = format!("standard identity {name} grid={:?}", grid.shape());
     check_solution(
-        extra.n,
-        0..extra.n,
+        main.n,
+        0..main.n,
         &identity,
         None,
         &z,
@@ -501,12 +495,12 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
         T::EPS,
         &what,
     );
-    check_colmat(extra.n, &identity, None, &values, T::EPS, &what);
+    check_colmat(main.n, &identity, None, &values, T::EPS, &what);
 
     // Generalized random, full spectrum, then reuse its factorized B.
     let gen_a = dense::<T>(Kind::Random, main.n);
     let gen_b = dense::<T>(Kind::PositiveDefinite, main.n);
-    let (gen_values, gen_z, b_factor, ld, _) = generalized_full::<T>(
+    let (gen_values, gen_z, b_factor, ld) = generalized_full::<T>(
         grid,
         exec,
         main,
@@ -556,20 +550,20 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
     );
 
     // A = B is a degenerate generalized problem with every eigenvalue one.
-    let same = dense::<T>(Kind::PositiveDefinite, extra.n);
-    let (values, z, _, _, _) = generalized_full::<T>(
+    let same = dense::<T>(Kind::PositiveDefinite, main.n);
+    let (values, z, _, _) = generalized_full::<T>(
         grid,
         exec,
-        extra,
+        main,
         Kind::PositiveDefinite,
         Kind::PositiveDefinite,
-        0..extra.n,
+        0..main.n,
         serial(),
     );
     let what = format!("generalized A=B {name} grid={:?}", grid.shape());
     check_solution(
-        extra.n,
-        0..extra.n,
+        main.n,
+        0..main.n,
         &same,
         Some(&same),
         &z,
@@ -577,11 +571,11 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
         T::EPS,
         &what,
     );
-    check_colmat(extra.n, &same, Some(&same), &values, T::EPS, &what);
+    check_colmat(main.n, &same, Some(&same), &values, T::EPS, &what);
 
     // Generalized small matrix.
     let small_b = dense::<T>(Kind::PositiveDefinite, small.n);
-    let (values, z, _, _, _) = generalized_full::<T>(
+    let (values, z, _, _) = generalized_full::<T>(
         grid,
         exec,
         small,
@@ -722,7 +716,7 @@ fn scalar<T: Element>(grid: &Grid<'_>, exec: &mut Exec<'_>, parallel: bool) {
         let what = format!("parallel standard {name} grid={:?}", grid.shape());
         check_solution(main.n, 0..main.n, &std_a, None, &z, &values, T::EPS, &what);
         check_colmat(main.n, &std_a, None, &values, T::EPS, &what);
-        let (values, z, _, _, _) = generalized_full::<T>(
+        let (values, z, _, _) = generalized_full::<T>(
             grid,
             exec,
             main,
