@@ -61,3 +61,16 @@ pub use band_reduction::{BandReduction, BandScalar, reduction_to_band};
 mod panel_broadcast;
 #[cfg(feature = "mpi")]
 pub use panel_broadcast::{broadcast_panel, broadcast_panel_transposed};
+
+#[cfg(feature = "mpi")]
+mod eigensolver;
+#[cfg(feature = "mpi")]
+pub use eigensolver::{HermitianEigen, hermitian_eigensolver};
+
+#[cfg(feature = "mpi")]
+mod gen_eigensolver;
+#[cfg(feature = "mpi")]
+pub use gen_eigensolver::{
+    GeneralizedEigensolverError, hermitian_generalized_eigensolver,
+    hermitian_generalized_eigensolver_factorized,
+};
