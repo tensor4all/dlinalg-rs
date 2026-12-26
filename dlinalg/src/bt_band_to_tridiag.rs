@@ -76,6 +76,17 @@ impl Block {
 /// 9 7 5 3 1
 /// ```
 fn blocks(n: usize, band: usize, complex: bool) -> Vec<(usize, Block)> {
+    let mut probes = 0;
+    blocks_with_probes(n, band, complex, &mut probes)
+}
+
+/// The blocks, counting the candidate blocks examined in the epoch scan.
+fn blocks_with_probes(
+    n: usize,
+    band: usize,
+    complex: bool,
+    probes: &mut usize,
+) -> Vec<(usize, Block)> {
     let sweeps = sweeps(n, complex);
     if sweeps == 0 {
         return Vec::new();
@@ -88,14 +99,17 @@ fn blocks(n: usize, band: usize, complex: bool) -> Vec<(usize, Block)> {
         let first_group = (groups - 1).saturating_sub(epoch);
         let first_step = epoch.saturating_sub(groups - 1);
         for (group, step) in (first_group..groups).zip(first_step..) {
+            *probes += 1;
             let first = group * band;
             // The number of steps does not increase from sweep to sweep.
             let k = (first..sweeps.min(first + band))
                 .take_while(|&sweep| step < steps(n, band, sweep))
                 .count();
-            if k > 0 {
-                blocks.push((epoch, Block { group, step, k }));
+            // Once a block is empty, so is every later one in this epoch.
+            if k == 0 {
+                break;
             }
+            blocks.push((epoch, Block { group, step, k }));
         }
     }
     blocks
