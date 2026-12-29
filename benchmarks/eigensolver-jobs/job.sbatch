@@ -42,6 +42,23 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Slurm copies this script into its spool directory, so SCRIPT_DIR is not
+# necessarily the repository's benchmarks/eigensolver-jobs directory. Prefer
+# the directory exported by plan.py, then a local checkout next to this script
+# (for --dry-run), then the submission directory's repository layout.
+SCRIPTS_DIR=""
+for candidate in \
+    "${DLINALG_JOB_SCRIPTS_DIR:-}" \
+    "$SCRIPT_DIR" \
+    "${SLURM_SUBMIT_DIR:+${SLURM_SUBMIT_DIR}/benchmarks/eigensolver-jobs}"; do
+    if [[ -n "$candidate" && -f "$candidate/run_cell.py" ]]; then
+        SCRIPTS_DIR="$candidate"
+        break
+    fi
+done
+[[ -n "$SCRIPTS_DIR" ]] || die \
+    "cannot find run_cell.py; set DLINALG_JOB_SCRIPTS_DIR or submit from the repository root"
+
 if [[ "$DRY_RUN" -eq 0 ]]; then
     [[ -n "${SLURM_JOB_ID:-}" ]] || die \
         "must run inside a Slurm allocation (SLURM_JOB_ID unset); use --dry-run to check without Slurm"
@@ -51,4 +68,4 @@ args=(--cell "$CELL_SPEC")
 if [[ "$DRY_RUN" -eq 1 ]]; then
     args+=(--dry-run)
 fi
-exec python3 "$SCRIPT_DIR/run_cell.py" "${args[@]}"
+exec python3 "$SCRIPTS_DIR/run_cell.py" "${args[@]}"

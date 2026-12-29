@@ -9,7 +9,7 @@ comparison from PR #42. This is part 3 of the maintainer decision of
 The multi-node machine is down until 2027-01-13. Nothing here submits a job or
 runs a measurement during preparation; the scripts only generate and check
 commands. No performance numbers have been measured or recorded yet. Never
-submit these jobs to ISSP or any shared host; they are for the dedicated
+submit these jobs to any shared cluster or shared host; they are for the dedicated
 multi-node machine once it is available.
 
 ## Files
@@ -60,7 +60,7 @@ git state and the exact commands.
 
 Build the two programs outside the compute allocation (for example on the
 submission host), then stage them on a shared filesystem visible to the compute
-nodes. Do not put results under `/projects/workers/`.
+nodes. Do not put results inside the worker slot directory.
 
 ```sh
 # dlinalg benchmark binary (PR #41)

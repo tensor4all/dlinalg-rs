@@ -281,7 +281,20 @@ class PlanTest(unittest.TestCase):
             mutated(**{"resources.ranks_per_node": 3}),
             mutated(**{"settings.grid": "2x3"}),
             mutated(**{"settings.stage": "thread_per_sweep"}),
-            mutated(**{"settings.stage": "hermitian_eigensolver", "settings.band": 16}),
+            mutated(
+                **{
+                    "settings.stage": "hermitian_eigensolver",
+                    "settings.band": 8,
+                    "settings.chunk": None,
+                }
+            ),
+            mutated(
+                **{
+                    "settings.stage": "hermitian_eigensolver",
+                    "settings.band": None,
+                    "settings.chunk": 16,
+                }
+            ),
             mutated(**{"kind": "external", "settings.stage": "reduction_to_band"}),
             mutated(**{"resources.nodes": 2}),
         ]
@@ -352,6 +365,7 @@ class PlanTest(unittest.TestCase):
                 self.assertIn("--ntasks-per-node=4", command)
                 self.assertIn("--partition=testpart", command)
                 self.assertIn(str(HERE / "job.sbatch"), command)
+                self.assertIn(f"DLINALG_JOB_SCRIPTS_DIR={HERE}", command)
                 self.assertNotIn("'$HOME", command)
             self.assertIn("DLINALG_EXTERNAL_DRIVER=/opt/scalapack/dlinalg-external-scalapack", commands[2])
             self.assertIn("DLINALG_BINARY=/opt/dlinalg/eigensolver", commands[0])
@@ -535,6 +549,114 @@ class RunCellTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("SLURM_JOB_ID", proc.stderr)
+
+    def test_job_sbatch_finds_run_cell_from_spooled_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            launcher, binary, driver = fake_tools(tmp_path)
+            cell_path = self.make_cell(tmp_path, launcher, "dlinalg")
+            spool_dir = tmp_path / "spool"
+            spool_dir.mkdir()
+            spooled = spool_dir / "job.sbatch"
+            spooled.write_text((HERE / "job.sbatch").read_text())
+            env = dict(os.environ)
+            env.pop("SLURM_JOB_ID", None)
+            env["DLINALG_JOB_SCRIPTS_DIR"] = str(HERE)
+            env["DLINALG_BINARY"] = str(binary)
+            env["DLINALG_EXTERNAL_DRIVER"] = str(driver)
+            env["DLINALG_OUT_ROOT"] = str(tmp_path / "results")
+            proc = subprocess.run(
+                ["bash", str(spooled), str(cell_path), "--dry-run"],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("DRY RUN OK", proc.stdout)
+            self.assertFalse((tmp_path / "results").exists())
+
+            # Without any resolvable scripts directory, fail cleanly.
+            env.pop("DLINALG_JOB_SCRIPTS_DIR")
+            env["SLURM_SUBMIT_DIR"] = str(tmp_path / "empty-submit")
+            proc = subprocess.run(
+                ["bash", str(spooled), str(cell_path), "--dry-run"],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("run_cell.py", proc.stderr)
+
+    def test_slurm_allocation_matches_cell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            launcher, binary, _ = fake_tools(tmp_path)
+            cell_path = self.make_cell(tmp_path, launcher, "dlinalg")
+            out_root = tmp_path / "results"
+            env = dict(os.environ)
+            env.update(
+                {
+                    "SLURM_JOB_ID": "12345",
+                    "SLURM_JOB_NUM_NODES": "1",
+                    "SLURM_NTASKS": "4",
+                    "SLURM_NTASKS_PER_NODE": "4(x1)",
+                    "SLURM_CPUS_PER_TASK": "1",
+                }
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HERE / "run_cell.py"),
+                    "--cell",
+                    str(cell_path),
+                    "--dlinalg-binary",
+                    str(binary),
+                    "--out-root",
+                    str(out_root),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(
+                (out_root / "test" / "test-dlinalg" / "records.jsonl").is_file()
+            )
+
+    def test_slurm_allocation_mismatch_fails_before_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            launcher, binary, _ = fake_tools(tmp_path)
+            cell_path = self.make_cell(tmp_path, launcher, "dlinalg")
+            out_root = tmp_path / "results"
+            env = dict(os.environ)
+            env.update(
+                {
+                    "SLURM_JOB_ID": "12345",
+                    "SLURM_JOB_NUM_NODES": "1",
+                    "SLURM_NTASKS": "8",
+                    "SLURM_NTASKS_PER_NODE": "4(x1)",
+                    "SLURM_CPUS_PER_TASK": "1",
+                }
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HERE / "run_cell.py"),
+                    "--cell",
+                    str(cell_path),
+                    "--dlinalg-binary",
+                    str(binary),
+                    "--out-root",
+                    str(out_root),
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("SLURM_NTASKS", proc.stderr)
+            self.assertFalse((out_root / "test" / "test-dlinalg").exists())
 
 
 if __name__ == "__main__":

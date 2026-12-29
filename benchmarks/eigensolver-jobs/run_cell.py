@@ -18,6 +18,7 @@ import math
 import os
 import pathlib
 import platform
+import re
 import shlex
 import subprocess
 import sys
@@ -226,6 +227,39 @@ def sha256_file(path: pathlib.Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def check_slurm_allocation(cell: dict[str, Any]) -> None:
+    """Fail closed when the Slurm allocation does not match the cell resources."""
+    if not os.environ.get("SLURM_JOB_ID"):
+        return
+    resources = cell["resources"]
+    expected = {
+        "SLURM_JOB_NUM_NODES": resources["nodes"],
+        "SLURM_NTASKS": resources["world_size"],
+        "SLURM_NTASKS_PER_NODE": resources["ranks_per_node"],
+        "SLURM_CPUS_PER_TASK": resources["cpus_per_task"],
+    }
+    mismatches: list[str] = []
+    for name, wanted in expected.items():
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            mismatches.append(f"{name} is unset (expected {wanted})")
+            continue
+        match = re.match(r"\s*(\d+)", raw)
+        if not match:
+            mismatches.append(
+                f"{name}={raw!r} has no leading integer (expected {wanted})"
+            )
+            continue
+        got = int(match.group(1))
+        if got != wanted:
+            mismatches.append(f"{name}={raw!r} parsed {got}, expected {wanted}")
+    if mismatches:
+        die(
+            "Slurm allocation does not match the cell resources: "
+            + "; ".join(mismatches)
+        )
 
 
 def slurm_facts() -> dict[str, Any]:
@@ -606,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, json.JSONDecodeError, ValueError) as error:
         die(f"invalid cell spec {args.cell}: {error}")
 
+    if not args.dry_run:
+        check_slurm_allocation(cell)
+
     dlinalg_binary = check_binary(args.dlinalg_binary, "dlinalg benchmark binary")
     external_driver = (
         check_binary(args.external_driver, "external ScaLAPACK driver")
@@ -639,7 +676,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("records.jsonl", "comparison.json", "job-metadata.json"):
+    for name in (
+        "records.jsonl",
+        "dlinalg.jsonl",
+        "external-scalapack.jsonl",
+        "comparison.json",
+        "job-metadata.json",
+    ):
         if (out_dir / name).exists():
             die(f"refusing to overwrite existing result {out_dir / name}")
 

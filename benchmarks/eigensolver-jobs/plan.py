@@ -787,7 +787,11 @@ def sbatch_command(
 ) -> str:
     resources = cell["resources"]
     expanded_out_root = os.path.expanduser(os.path.expandvars(out_root))
-    env = [f"DLINALG_OUT_ROOT={shlex.quote(expanded_out_root)}"]
+    scripts_dir = pathlib.Path(job_script).resolve().parent
+    env = [
+        f"DLINALG_JOB_SCRIPTS_DIR={shlex.quote(str(scripts_dir))}",
+        f"DLINALG_OUT_ROOT={shlex.quote(expanded_out_root)}",
+    ]
     if dlinalg_binary:
         env.append(f"DLINALG_BINARY={shlex.quote(dlinalg_binary)}")
     else:
