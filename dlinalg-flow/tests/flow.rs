@@ -243,47 +243,53 @@ fn caught_expansion_unwind_still_cancels_run() {
 }
 
 fn coordinator_tasks_use_the_coordinator() {
-    for coordinator_tasks in [false, true] {
-        let pool = test_pool(2);
-        let mut exec = Exec::new(&pool, 2).unwrap();
-        let coordinator = thread::current().id();
-        let ran_on_coordinator = AtomicBool::new(false);
-        let (started, start) = mpsc::channel();
-        let (release, released) = mpsc::channel::<()>();
-        let ran = &ran_on_coordinator;
-        let stats = run(
-            &mut exec,
-            Options {
-                multi_rank: true,
+    for multi_rank in [false, true] {
+        for coordinator_tasks in [false, true] {
+            let pool = test_pool(2);
+            let mut exec = Exec::new(&pool, 2).unwrap();
+            let coordinator = thread::current().id();
+            let ran_on_coordinator = AtomicBool::new(false);
+            let (started, start) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let ran = &ran_on_coordinator;
+            let stats = run(
+                &mut exec,
+                Options {
+                    multi_rank,
+                    coordinator_tasks,
+                    ..Options::default()
+                },
+                move |f| {
+                    let x = f.register(0_u32);
+                    f.task(Priority::Normal, &[], move |_| {
+                        started.send(()).unwrap();
+                        if coordinator_tasks {
+                            released.recv().unwrap();
+                        } else {
+                            let _ = released.recv_timeout(Duration::from_millis(200));
+                        }
+                    });
+                    start.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let out = x.clone();
+                    f.task(Priority::Normal, &[x.write()], move |ctx| {
+                        if thread::current().id() == coordinator {
+                            ran.store(true, Relaxed);
+                        }
+                        *ctx.write(&out) += 1;
+                    });
+                    // With a dedicated coordinator the worker finishes the blocker
+                    // first; with coordinator tasks the coordinator runs it at once.
+                    assert_eq!(*f.wait(&x), 1);
+                    let _ = release.send(());
+                },
+            );
+            assert_eq!(
+                ran_on_coordinator.load(Relaxed),
                 coordinator_tasks,
-                ..Options::default()
-            },
-            move |f| {
-                let x = f.register(0_u32);
-                f.task(Priority::Normal, &[], move |_| {
-                    started.send(()).unwrap();
-                    let _ = released.recv_timeout(Duration::from_millis(200));
-                });
-                start.recv_timeout(Duration::from_secs(5)).unwrap();
-                let out = x.clone();
-                f.task(Priority::Normal, &[x.write()], move |ctx| {
-                    if thread::current().id() == coordinator {
-                        ran.store(true, Relaxed);
-                    }
-                    *ctx.write(&out) += 1;
-                });
-                // With a dedicated coordinator the worker finishes the blocker
-                // first; with coordinator tasks the coordinator runs it at once.
-                assert_eq!(*f.wait(&x), 1);
-                let _ = release.send(());
-            },
-        );
-        assert_eq!(
-            ran_on_coordinator.load(Relaxed),
-            coordinator_tasks,
-            "coordinator_tasks={coordinator_tasks}"
-        );
-        assert_eq!(stats.tasks, 2);
+                "multi_rank={multi_rank} coordinator_tasks={coordinator_tasks}"
+            );
+            assert_eq!(stats.tasks, 2);
+        }
     }
 }
 

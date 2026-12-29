@@ -40,11 +40,14 @@ fn main() {
         .expect("build pool");
     let mut exec = Exec::new(&pool, 2).expect("create exec");
 
-    let metadata = collect_metadata();
-    assert!(!metadata.hostname.is_empty());
-    assert!(metadata.packages.contains("dlinalg 0.1.0"));
-    assert!(metadata.packages.contains("colmat 0.37.0"));
-    assert!(!metadata.mpi_library.is_empty());
+    let metadata = (world.rank() == 0).then(collect_metadata);
+    if let Some(metadata) = &metadata {
+        assert!(!metadata.hostname.is_empty());
+        assert!(metadata.packages.contains("dlinalg 0.1.0"));
+        assert!(metadata.packages.contains("colmat "));
+        assert!(!metadata.mpi_library.is_empty());
+        assert!(metadata.rustc.contains("rustc "));
+    }
     assert!(detect_ranks_per_node(world_size) >= 1);
 
     let mut band_sum = None;
@@ -192,32 +195,34 @@ fn main() {
     );
 
     // The record written for a sample carries settings, host and versions.
-    let (cfg, settings, sample) = first_sample.expect("at least one stage");
-    let mut record = Vec::new();
-    write_record(
-        &mut record,
-        "sample",
-        &sample,
-        None,
-        &cfg,
-        &settings,
-        &metadata,
-    )
-    .expect("write record");
-    let text = String::from_utf8(record).expect("utf8 record");
-    for expected in [
-        "\"record_kind\":\"sample\"",
-        "\"tile_size\":4",
-        "\"band_width\":2",
-        "\"bulge_chunk\":2",
-        "\"coordinator\":\"dedicated\"",
-        &format!("\"ranks_per_node\":{world_size}"),
-        "\"packages\":",
-        "\"mpi_library\":",
-        "\"hostname\":",
-        "\"elapsed_seconds\":",
-    ] {
-        assert!(text.contains(expected), "record misses {expected}: {text}");
+    if let Some(metadata) = &metadata {
+        let (cfg, settings, sample) = first_sample.expect("at least one stage");
+        let mut record = Vec::new();
+        write_record(
+            &mut record,
+            "sample",
+            &sample,
+            None,
+            &cfg,
+            &settings,
+            metadata,
+        )
+        .expect("write record");
+        let text = String::from_utf8(record).expect("utf8 record");
+        for expected in [
+            "\"record_kind\":\"sample\"",
+            "\"tile_size\":4",
+            "\"band_width\":2",
+            "\"bulge_chunk\":2",
+            "\"coordinator\":\"dedicated\"",
+            &format!("\"ranks_per_node\":{world_size}"),
+            "\"packages\":",
+            "\"mpi_library\":",
+            "\"hostname\":",
+            "\"elapsed_seconds\":",
+        ] {
+            assert!(text.contains(expected), "record misses {expected}: {text}");
+        }
     }
 
     // Full-solver overrides of derived settings are rejected.

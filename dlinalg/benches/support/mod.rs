@@ -24,6 +24,7 @@ use dlinalg::{
     reduction_to_band, solve_lower_adjoint, tridiagonal_eigen,
 };
 use dlinalg_flow::{Options, Stats};
+use mpi::{topology::SimpleCommunicator, traits::*};
 use num_complex::{Complex32, Complex64};
 use threadteam::Exec;
 
@@ -617,7 +618,7 @@ pub struct Metadata {
     pub scaling_cur_freq_khz: String,
     /// SMT state.
     pub smt_active: String,
-    /// `rustc --version` output.
+    /// `rustc --version` output captured at build time.
     pub rustc: String,
     /// `MPI_Get_library_version` output.
     pub mpi_library: String,
@@ -625,9 +626,9 @@ pub struct Metadata {
     pub mpi_version: String,
     /// Locked package versions embedded at build time.
     pub packages: String,
-    /// Git commit of the working directory when the program started.
+    /// Git commit embedded at build time.
     pub git_commit: String,
-    /// Whether the working directory was dirty.
+    /// Whether the working tree was dirty at build time.
     pub git_dirty: bool,
     /// Whether debug assertions were compiled in.
     pub debug_assertions: bool,
@@ -637,6 +638,19 @@ fn read_trim(path: &str) -> String {
     std::fs::read_to_string(path)
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unavailable".to_string())
+}
+
+fn boost_state() -> String {
+    let boost = read_trim("/sys/devices/system/cpu/cpufreq/boost");
+    if boost != "unavailable" {
+        return boost;
+    }
+    // intel_pstate exposes the inverted flag: no_turbo 0 means boost enabled.
+    match read_trim("/sys/devices/system/cpu/intel_pstate/no_turbo").as_str() {
+        "0" => "1".to_string(),
+        "1" => "0".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn command_line(program: &str, args: &[&str]) -> String {
@@ -735,7 +749,7 @@ fn package_versions() -> String {
     found.join("; ")
 }
 
-/// Collect the host and library metadata once before timing.
+/// Collect the host and library metadata once on rank 0 before timing.
 pub fn collect_metadata() -> Metadata {
     let (mpi_major, mpi_minor) = mpi::environment::version();
     let mpi_library = mpi::environment::library_version()
@@ -748,12 +762,6 @@ pub fn collect_metadata() -> Metadata {
                 .map(usize::from)
                 .unwrap_or(0)
         });
-    let git_commit = command_line("git", &["rev-parse", "HEAD"]);
-    let git_dirty = Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .is_some_and(|output| output.status.success() && !output.stdout.is_empty());
     Metadata {
         hostname: read_trim("/proc/sys/kernel/hostname"),
         kernel: read_trim("/proc/sys/kernel/osrelease"),
@@ -766,16 +774,16 @@ pub fn collect_metadata() -> Metadata {
         mem_total: mem_total(),
         governor: read_trim("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"),
         scaling_driver: read_trim("/sys/devices/system/cpu/cpufreq/policy0/scaling_driver"),
-        boost: read_trim("/sys/devices/system/cpu/cpufreq/boost"),
+        boost: boost_state(),
         scaling_max_freq_khz: read_trim("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"),
         scaling_cur_freq_khz: read_trim("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq"),
         smt_active: read_trim("/sys/devices/system/cpu/smt/active"),
-        rustc: command_line("rustc", &["--version"]),
+        rustc: env!("DLINALG_BUILD_RUSTC").to_string(),
         mpi_library,
         mpi_version: format!("{mpi_major}.{mpi_minor}"),
         packages: package_versions(),
-        git_commit,
-        git_dirty,
+        git_commit: env!("DLINALG_BUILD_GIT_COMMIT").to_string(),
+        git_dirty: env!("DLINALG_BUILD_GIT_DIRTY") == "true",
         debug_assertions: cfg!(debug_assertions),
     }
 }
@@ -1031,6 +1039,7 @@ pub fn measure_stage<T: BenchScalar>(
             let mut work = vec![T::new(0.0, 0.0); template.len()];
             Box::new(move |exec, options| {
                 work.copy_from_slice(&template);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let mut matrix = MatrixMut::from_scalapack(dist, &mut work, ld);
                 let result = reduction_to_band(exec, options, grid, &mut matrix, band);
@@ -1056,6 +1065,7 @@ pub fn measure_stage<T: BenchScalar>(
             };
             Box::new(move |exec, options| {
                 let matrix = MatrixMut::from_scalapack(dist, &mut data, ld);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let result = band_to_tridiagonal(exec, options, grid, &matrix, band, blocks)
                     .expect("band_to_tridiagonal");
@@ -1077,7 +1087,7 @@ pub fn measure_stage<T: BenchScalar>(
         }
         Stage::ThreadPerSweep => {
             let band = settings.band_width.expect("band width");
-            let threads = settings.threads;
+            let threads = if settings.serial { 1 } else { settings.threads };
             Box::new(move |_exec, _options| {
                 let start = Instant::now();
                 let diagonal = thread_per_sweep::<T>(n, band, threads);
@@ -1104,6 +1114,7 @@ pub fn measure_stage<T: BenchScalar>(
             let mut work = vec![T::new(0.0, 0.0); template.len()];
             Box::new(move |exec, options| {
                 work.copy_from_slice(&template);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let mut matrix_z = MatrixMut::from_scalapack(dist, &mut work, ld);
                 let result =
@@ -1143,6 +1154,7 @@ pub fn measure_stage<T: BenchScalar>(
             let mut work = vec![T::new(0.0, 0.0); template.len()];
             Box::new(move |exec, options| {
                 work.copy_from_slice(&template);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let mut matrix_e = MatrixMut::from_scalapack(dist, &mut work, ld);
                 let stats =
@@ -1170,6 +1182,7 @@ pub fn measure_stage<T: BenchScalar>(
             let mut c_work = vec![T::new(0.0, 0.0); template_c.len()];
             Box::new(move |exec, options| {
                 c_work.copy_from_slice(&template_c);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let mut matrix_c = MatrixMut::from_scalapack(dist, &mut c_work, ld);
                 let matrix_v = MatrixMut::from_scalapack(dist, &mut v_data, ld);
@@ -1198,6 +1211,7 @@ pub fn measure_stage<T: BenchScalar>(
             let mut work = vec![T::new(0.0, 0.0); template.len()];
             Box::new(move |exec, options| {
                 work.copy_from_slice(&template);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let mut matrix = MatrixMut::from_scalapack(dist, &mut work, ld);
                 let report = cholesky(exec, options, grid, &mut matrix);
@@ -1226,6 +1240,7 @@ pub fn measure_stage<T: BenchScalar>(
                 a_work.copy_from_slice(&template_a);
                 let mut matrix_a = MatrixMut::from_scalapack(dist, &mut a_work, ld);
                 let mut l_matrix = MatrixMut::from_scalapack(dist, &mut l_data, ld);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let stats = gen_to_std(exec, options, grid, &mut matrix_a, &mut l_matrix);
                 let elapsed = start.elapsed();
@@ -1253,6 +1268,7 @@ pub fn measure_stage<T: BenchScalar>(
                 z_work.copy_from_slice(&template_z);
                 let mut matrix_z = MatrixMut::from_scalapack(dist, &mut z_work, ld);
                 let mut l_matrix = MatrixMut::from_scalapack(dist, &mut l_data, ld);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let stats = solve_lower_adjoint(exec, options, grid, &mut l_matrix, &mut matrix_z);
                 let elapsed = start.elapsed();
@@ -1274,6 +1290,7 @@ pub fn measure_stage<T: BenchScalar>(
             Box::new(move |exec, options| {
                 a_work.copy_from_slice(&template_a);
                 z_work.copy_from_slice(&template_z);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let mut matrix_a = MatrixMut::from_scalapack(dist, &mut a_work, ld);
                 let mut matrix_z = MatrixMut::from_scalapack(dist, &mut z_work, ld);
@@ -1307,6 +1324,7 @@ pub fn measure_stage<T: BenchScalar>(
                 a_work.copy_from_slice(&template_a);
                 b_work.copy_from_slice(&template_b);
                 z_work.copy_from_slice(&template_z);
+                SimpleCommunicator::world().barrier();
                 let start = Instant::now();
                 let mut matrix_a = MatrixMut::from_scalapack(dist, &mut a_work, ld);
                 let mut matrix_b = MatrixMut::from_scalapack(dist, &mut b_work, ld);
@@ -1463,10 +1481,6 @@ fn local_data<T: BenchScalar>(dist: Distribution, entry: impl Fn(usize, usize) -
     data
 }
 
-fn sweeps_real(n: usize) -> usize {
-    n.saturating_sub(2)
-}
-
 fn steps_of(n: usize, band: usize, sweep: usize) -> usize {
     if band == 1 || sweep + 2 == n {
         1
@@ -1497,7 +1511,7 @@ pub fn thread_per_sweep<T: BenchScalar>(n: usize, band: usize, threads: usize) -
             Mutex::new(data)
         })
         .collect();
-    let sweeps = sweeps_real(n);
+    let sweeps = n.saturating_sub(if T::COMPLEX { 1 } else { 2 });
     let done: Vec<AtomicUsize> = (0..sweeps).map(|_| AtomicUsize::new(0)).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {

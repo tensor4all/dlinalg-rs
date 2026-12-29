@@ -18,7 +18,7 @@ Not in scope: scheduling across ranks, work stealing between ranks, GPU, `async`
 |---|---|
 | Base | threadteam only. hataori is not used, and the executor has no MPI dependency |
 | Threads | Use the caller's `Exec`; never create a pool |
-| Participant 0 | Coordinator: submission, expansion and all MPI. No computation when more than one rank takes part unless `Options::coordinator_tasks` is set; then it also runs normal tasks, never a gang member |
+| Participant 0 | Coordinator: submission, expansion and all MPI. No computation unless `Options::coordinator_tasks` is set or the run is serial; then it also runs normal tasks, never a gang member |
 | Participants 1 to C | Workers: computation only, never MPI |
 | MPI level | `MPI_THREAD_FUNNELED` |
 | Kernels in a task | Sequential (`Par::Seq` in colmat) |
@@ -49,7 +49,7 @@ participant C   task  task  task  task         at least one worker stays outside
 
 pika offers the same as an option (`PIKA_MPI_ENABLE_POOL`, off by default; not created on one rank or with fewer than two threads). Without it, pika's compute threads poll between tasks, and DLA-Future requires `MPI_THREAD_MULTIPLE`.
 
-With a single rank (`Options::multi_rank` false) the coordinator also computes while it waits, unless an operation is in flight or a gang runs. With several ranks, `Options::coordinator_tasks` (off by default) lets the coordinator run normal tasks as well; it never joins a gang and does not poll MPI while a task runs.
+In a serial run (`Options::serial`, or a team of one participant) the coordinator also computes. Otherwise `Options::coordinator_tasks` (off by default) lets the coordinator run normal tasks as well; it never joins a gang and does not poll MPI while a task runs.
 
 ## 3. Task kinds
 

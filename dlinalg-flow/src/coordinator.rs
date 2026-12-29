@@ -259,14 +259,13 @@ impl<'env> Flow<'_, 'env> {
                     return;
                 }
                 let idle = state.gang.is_none() && self.local.borrow().active.is_empty();
-                // With one rank, or when asked to, the coordinator also
+                // In a serial run, or when asked to, the coordinator also
                 // computes normal tasks. It never takes a gang member.
-                let kinds: &[Kind] =
-                    if self.serial || self.coordinator_tasks || (idle && !scheduler.multi_rank) {
-                        &[Kind::Expansion, Kind::High, Kind::Normal]
-                    } else {
-                        &[Kind::Expansion]
-                    };
+                let kinds: &[Kind] = if self.serial || self.coordinator_tasks {
+                    &[Kind::Expansion, Kind::High, Kind::Normal]
+                } else {
+                    &[Kind::Expansion]
+                };
                 (state.graph.claim(kinds), idle)
             };
             match claimed {

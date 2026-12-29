@@ -5,7 +5,9 @@
 //! library versions that produced it. Run it collectively, for example:
 //!
 //! ```sh
-//! mpiexec -n 4 target/release/deps/eigensolver-* \
+//! cargo build --locked --release -p dlinalg --features mpi --bench eigensolver
+//! exe=$(find target/release/deps -maxdepth 1 -name 'eigensolver-*' ! -name '*.d' | head -n 1)
+//! mpiexec -n 4 "$exe" \
 //!   --stage band_to_tridiagonal --n 512 --tile 64 --band 16 --chunk 64 \
 //!   --coordinator dedicated --threads 2 --repeats 3 --out records.jsonl
 //! ```
@@ -57,7 +59,7 @@ fn main() {
         Ok(settings) => settings,
         Err(error) => {
             eprintln!("error: {error}");
-            std::process::exit(2);
+            world.abort(2);
         }
     };
     let grid = Grid::new(
@@ -77,7 +79,6 @@ fn main() {
         coordinator_tasks: settings.coordinator == Coordinator::ShortTasks,
         ..Options::default()
     };
-    let metadata = collect_metadata();
 
     let mut samples = match settings.scalar {
         ScalarKind::F64 => measure_stage::<f64>(&cfg, &settings, &grid, &mut exec, options),
@@ -87,7 +88,7 @@ fn main() {
     }
     .unwrap_or_else(|error| {
         eprintln!("error: {error}");
-        std::process::exit(2);
+        world.abort(2);
     });
 
     let local: Vec<f64> = samples
@@ -102,9 +103,10 @@ fn main() {
     }
 
     if world.rank() == 0 {
+        let metadata = collect_metadata();
         if let Err(error) = write_results(cfg.out.as_ref(), &samples, &cfg, &settings, &metadata) {
             eprintln!("error: {error}");
-            std::process::exit(1);
+            world.abort(1);
         }
         for sample in &samples {
             eprintln!(
@@ -145,17 +147,14 @@ fn write_results(
     }
     if !samples.is_empty() {
         let mut times: Vec<f64> = samples.iter().map(|s| s.elapsed_seconds).collect();
-        times.sort_by(f64::total_cmp);
+        let median_seconds = median_of(&mut times);
+        let mut local_times: Vec<f64> = samples.iter().map(|s| s.elapsed_local_seconds).collect();
+        let local_median = median_of(&mut local_times);
         let count = times.len();
-        let median = if count % 2 == 1 {
-            times[count / 2]
-        } else {
-            0.5 * (times[count / 2 - 1] + times[count / 2])
-        };
         let summary = Sample {
             repeat: 0,
-            elapsed_seconds: median,
-            elapsed_local_seconds: median,
+            elapsed_seconds: median_seconds,
+            elapsed_local_seconds: local_median,
             setup_seconds: samples[0].setup_seconds,
             stats: samples[0].stats,
             info: samples[0].info,
@@ -165,11 +164,21 @@ fn write_results(
             &mut writer,
             "summary",
             &summary,
-            Some((median, times[0], times[count - 1], count)),
+            Some((median_seconds, times[0], times[count - 1], count)),
             cfg,
             settings,
             metadata,
         )?;
     }
     writer.flush()
+}
+
+fn median_of(times: &mut [f64]) -> f64 {
+    times.sort_by(f64::total_cmp);
+    let count = times.len();
+    if count % 2 == 1 {
+        times[count / 2]
+    } else {
+        0.5 * (times[count / 2 - 1] + times[count / 2])
+    }
 }
