@@ -320,7 +320,8 @@ else
 EOF
 fi
 
-run "$MPICC" -O2 -std=c11 -DNDEBUG -Wall -Wextra -I"$BUILD_DIR" -I"$SCRIPT_DIR" \
+run "$MPICC" -O2 -std=c11 -DNDEBUG -Wall -Wextra -include "$INFO_HEADER" \
+    -I"$BUILD_DIR" -I"$SCRIPT_DIR" \
     -c "$SCRIPT_DIR/driver.c" -o "$BUILD_DIR/driver.o"
 run "$MPICC" -O2 -std=c11 -DNDEBUG -Wall -Wextra -I"$SCRIPT_DIR" \
     -c "$SCRIPT_DIR/generator.c" -o "$BUILD_DIR/generator.o"

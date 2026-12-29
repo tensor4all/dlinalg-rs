@@ -9,6 +9,12 @@
  */
 #include "generator.h"
 
+#if !defined(EXTERNAL_SCALAPACK_VERSION) && defined(__has_include)
+#  if __has_include("build-info.h")
+#    include "build-info.h"
+#  endif
+#endif
+
 #include <math.h>
 #include <mpi.h>
 #include <stdint.h>
@@ -44,9 +50,9 @@
 #endif
 
 /* C-callable entry points implemented in scalapack_wrapper.f90. */
-extern void scalapack_grid_init(int *nprow, int *npcol, int *myrow, int *mycol);
-extern void scalapack_local_shape(int *n, int *block, int *local_rows, int *local_cols);
-extern void scalapack_setup(int *scalar, int *generalized, int *n, int *block, int *ld,
+extern void scalapack_grid_init(int nprow, int npcol, int *myrow, int *mycol);
+extern void scalapack_local_shape(int n, int block, int *local_rows, int *local_cols);
+extern void scalapack_setup(int scalar, int generalized, int n, int block, int ld,
                             void *a, void *b, void *z, void *w, int *info);
 extern void scalapack_solve_f64(void *a, void *b, void *z, void *w, int *info);
 extern void scalapack_solve_f32(void *a, void *b, void *z, void *w, int *info);
@@ -499,7 +505,7 @@ typedef struct {
     char scaling_max_freq_khz[64];
     char scaling_cur_freq_khz[64];
     char smt_active[64];
-    char mpi_library[1024];
+    char mpi_library[MPI_MAX_LIBRARY_VERSION_STRING];
     char mpi_version[64];
 } Metadata;
 
@@ -534,10 +540,14 @@ static void collect_metadata(Metadata *meta) {
     read_trim("/sys/devices/system/cpu/smt/active", meta->smt_active,
               sizeof(meta->smt_active));
 
-    char raw[1024];
+    char raw[MPI_MAX_LIBRARY_VERSION_STRING] = {0};
     int raw_len = 0;
-    MPI_Get_library_version(raw, &raw_len);
-    raw[raw_len < (int)sizeof(raw) ? raw_len : (int)sizeof(raw) - 1] = '\0';
+    if (MPI_Get_library_version(raw, &raw_len) != MPI_SUCCESS || raw_len < 0) {
+        snprintf(raw, sizeof(raw), "unavailable");
+        raw_len = (int)strlen(raw);
+    }
+    if (raw_len > (int)sizeof(raw) - 1) raw_len = (int)sizeof(raw) - 1;
+    raw[raw_len] = '\0';
     /* Match the Rust record: trim trailing NULs, replace newlines with spaces. */
     size_t len = strlen(raw);
     while (len > 0 && (raw[len - 1] == '\0' || raw[len - 1] == '\n' ||
@@ -766,20 +776,18 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    int nprow = cfg.grid_rows, npcol = cfg.grid_cols;
     int myrow = 0, mycol = 0;
-    scalapack_grid_init(&nprow, &npcol, &myrow, &mycol);
-    if (nprow != cfg.grid_rows || npcol != cfg.grid_cols) {
+    scalapack_grid_init(cfg.grid_rows, cfg.grid_cols, &myrow, &mycol);
+    if (myrow < 0 || mycol < 0) {
         if (rank == 0) {
-            fprintf(stderr, "error: BLACS grid %dx%d differs from requested %dx%d\n",
-                    nprow, npcol, cfg.grid_rows, cfg.grid_cols);
+            fprintf(stderr, "error: BLACS grid initialization failed for requested %dx%d\n",
+                    cfg.grid_rows, cfg.grid_cols);
         }
         MPI_Abort(MPI_COMM_WORLD, 2);
     }
 
     int local_rows = 0, local_cols = 0;
-    int n_arg = cfg.n, block_arg = cfg.block;
-    scalapack_local_shape(&n_arg, &block_arg, &local_rows, &local_cols);
+    scalapack_local_shape(cfg.n, cfg.block, &local_rows, &local_cols);
     int expected_rows = dl_axis_local_len(cfg.n, cfg.block, myrow, cfg.grid_rows);
     int expected_cols = dl_axis_local_len(cfg.n, cfg.block, mycol, cfg.grid_cols);
     if (local_rows != expected_rows || local_cols != expected_cols) {
@@ -815,10 +823,8 @@ int main(int argc, char **argv) {
     }
     memset(work_z, 0, local_elems * cfg.ops->elem_size);
 
-    int scalar_code = cfg.ops->code;
-    int generalized = cfg.generalized;
     int setup_info = 0;
-    scalapack_setup(&scalar_code, &generalized, &n_arg, &block_arg, &ld,
+    scalapack_setup(cfg.ops->code, cfg.generalized, cfg.n, cfg.block, ld,
                     template_a, template_b, work_z, evals, &setup_info);
     double setup_seconds = now_seconds() - setup_start;
     if (setup_info != 0) {

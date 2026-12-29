@@ -127,7 +127,7 @@ contains
       if (generalized_s /= 0) then
         call pdsygvx(1, 'V', 'A', 'L', n_s, a_d, 1, 1, desc_a, b_d, 1, 1, &
                      desc_b, 0.0_c_double, 0.0_c_double, 0, 0, 0.0_c_double, &
-                     m_q, nz_q, w_d, 0.0_c_double, z_d, 1, 1, desc_a, &
+                     m_q, nz_q, w_d, -1.0_c_double, z_d, 1, 1, desc_a, &
                      work_q_d, -1, iwork_q, -1, ifail, iclustr, gap_d, iinfo)
       else
         call pdsyevd('V', 'L', n_s, a_d, 1, 1, desc_a, w_d, z_d, 1, 1, desc_a, &
@@ -150,7 +150,7 @@ contains
       if (generalized_s /= 0) then
         call pssygvx(1, 'V', 'A', 'L', n_s, a_s, 1, 1, desc_a, b_s, 1, 1, &
                      desc_b, 0.0_c_float, 0.0_c_float, 0, 0, 0.0_c_float, &
-                     m_q, nz_q, w_s, 0.0_c_float, z_s, 1, 1, desc_a, &
+                     m_q, nz_q, w_s, -1.0_c_float, z_s, 1, 1, desc_a, &
                      work_q_s, -1, iwork_q, -1, ifail, iclustr, gap_s, iinfo)
       else
         call pssyevd('V', 'L', n_s, a_s, 1, 1, desc_a, w_s, z_s, 1, 1, desc_a, &
@@ -173,7 +173,7 @@ contains
       if (generalized_s /= 0) then
         call pzhegvx(1, 'V', 'A', 'L', n_s, a_z, 1, 1, desc_a, b_z, 1, 1, &
                      desc_b, 0.0_c_double, 0.0_c_double, 0, 0, 0.0_c_double, &
-                     m_q, nz_q, w_d, 0.0_c_double, z_z, 1, 1, desc_a, &
+                     m_q, nz_q, w_d, -1.0_c_double, z_z, 1, 1, desc_a, &
                      work_q_z, -1, rwork_q_z, -1, iwork_q, -1, ifail, &
                      iclustr, gap_d, iinfo)
       else
@@ -198,7 +198,7 @@ contains
       if (generalized_s /= 0) then
         call pchegvx(1, 'V', 'A', 'L', n_s, a_c, 1, 1, desc_a, b_c, 1, 1, &
                      desc_b, 0.0_c_float, 0.0_c_float, 0, 0, 0.0_c_float, &
-                     m_q, nz_q, w_s, 0.0_c_float, z_c, 1, 1, desc_a, &
+                     m_q, nz_q, w_s, -1.0_c_float, z_c, 1, 1, desc_a, &
                      work_q_c, -1, rwork_q_c, -1, iwork_q, -1, ifail, &
                      iclustr, gap_s, iinfo)
       else
@@ -235,7 +235,7 @@ contains
     if (generalized_s /= 0) then
       call pdsygvx(1, 'V', 'A', 'L', n_s, a, 1, 1, desc_a, b, 1, 1, desc_b, &
                    0.0_c_double, 0.0_c_double, 0, 0, 0.0_c_double, m_q, nz_q, &
-                   w, 0.0_c_double, z, 1, 1, desc_a, work_d, lwork_s, iwork, &
+                   w, -1.0_c_double, z, 1, 1, desc_a, work_d, lwork_s, iwork, &
                    liwork_s, ifail, iclustr, gap_d, iinfo)
     else
       call pdsyevd('V', 'L', n_s, a, 1, 1, desc_a, w, z, 1, 1, desc_a, &
@@ -257,7 +257,7 @@ contains
     if (generalized_s /= 0) then
       call pssygvx(1, 'V', 'A', 'L', n_s, a, 1, 1, desc_a, b, 1, 1, desc_b, &
                    0.0_c_float, 0.0_c_float, 0, 0, 0.0_c_float, m_q, nz_q, &
-                   w, 0.0_c_float, z, 1, 1, desc_a, work_s, lwork_s, iwork, &
+                   w, -1.0_c_float, z, 1, 1, desc_a, work_s, lwork_s, iwork, &
                    liwork_s, ifail, iclustr, gap_s, iinfo)
     else
       call pssyevd('V', 'L', n_s, a, 1, 1, desc_a, w, z, 1, 1, desc_a, &
@@ -280,7 +280,7 @@ contains
     if (generalized_s /= 0) then
       call pzhegvx(1, 'V', 'A', 'L', n_s, a, 1, 1, desc_a, b, 1, 1, desc_b, &
                    0.0_c_double, 0.0_c_double, 0, 0, 0.0_c_double, m_q, nz_q, &
-                   w, 0.0_c_double, z, 1, 1, desc_a, work_z, lwork_s, rwork_z, &
+                   w, -1.0_c_double, z, 1, 1, desc_a, work_z, lwork_s, rwork_z, &
                    lrwork_s, iwork, liwork_s, ifail, iclustr, gap_d, iinfo)
     else
       call pzheevd('V', 'L', n_s, a, 1, 1, desc_a, w, z, 1, 1, desc_a, &
@@ -303,7 +303,7 @@ contains
     if (generalized_s /= 0) then
       call pchegvx(1, 'V', 'A', 'L', n_s, a, 1, 1, desc_a, b, 1, 1, desc_b, &
                    0.0_c_float, 0.0_c_float, 0, 0, 0.0_c_float, m_q, nz_q, &
-                   w, 0.0_c_float, z, 1, 1, desc_a, work_c, lwork_s, rwork_c, &
+                   w, -1.0_c_float, z, 1, 1, desc_a, work_c, lwork_s, rwork_c, &
                    lrwork_s, iwork, liwork_s, ifail, iclustr, gap_s, iinfo)
     else
       call pcheevd('V', 'L', n_s, a, 1, 1, desc_a, w, z, 1, 1, desc_a, &
