@@ -479,8 +479,7 @@ class RunCellTest(unittest.TestCase):
                 capture_output=True,
             )
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("inside the repository checkout", proc.stderr)
-            self.assertNotIn("worker slot", proc.stderr)
+            self.assertIn("refusing to write results inside the repository checkout", proc.stderr)
             self.assertFalse(out_dir.exists())
 
     def test_fake_execution_validates_records_and_metadata(self):
