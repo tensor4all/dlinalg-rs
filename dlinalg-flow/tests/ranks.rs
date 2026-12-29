@@ -398,6 +398,7 @@ fn execute(program: &Arc<Vec<Op>>, seed: u64, ranks: &[Rank]) -> Vec<([u64; DATA
                     serial: setup.serial,
                     live_limit: setup.limit,
                     multi_rank: true,
+                    coordinator_tasks: false,
                     on_fatal: None,
                 };
                 let stats = run(&mut exec, options, |f| {
