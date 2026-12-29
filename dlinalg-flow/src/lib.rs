@@ -42,10 +42,14 @@ pub struct Options {
     pub serial: bool,
     /// Maximum number of unfinished outer tasks, including expansions. `None` is unlimited.
     pub live_limit: Option<NonZeroUsize>,
-    /// More than one rank takes part. The coordinator then does not compute
-    /// while there are workers, and a panic or [`Fatal`] error calls
+    /// More than one rank takes part. A panic or [`Fatal`] error then calls
     /// [`on_fatal`](Self::on_fatal) instead of unwinding.
     pub multi_rank: bool,
+    /// Let the coordinator run normal tasks as well when more than one rank
+    /// takes part. Off by default: the coordinator then only submits, expands
+    /// and drives communication. The coordinator never joins a gang, and it
+    /// does not poll MPI while a task runs.
+    pub coordinator_tasks: bool,
     /// Called on the coordinator, with a description, when a run of several
     /// ranks cannot continue. It must end the whole job (with MPI, call
     /// `MPI_Abort`). `None` aborts the process.
@@ -266,6 +270,7 @@ pub struct Flow<'a, 'env> {
     expansion: Option<(Id, &'a Accesses)>,
     limit: Option<NonZeroUsize>,
     serial: bool,
+    coordinator_tasks: bool,
     workers: usize,
 }
 

@@ -107,6 +107,8 @@ timed_tests!(
     task_panic_joins_and_preserves_the_payload,
     expansion_panic_stops_later_worker_task_and_preserves_payload,
     caught_expansion_unwind_still_cancels_run,
+    coordinator_tasks_use_the_coordinator,
+    coordinator_tasks_never_join_gangs,
 );
 
 fn borrowed_seeded_programs_match_serial() {
@@ -238,4 +240,88 @@ fn caught_expansion_unwind_still_cancels_run() {
         assert!(caught);
         assert_eq!(panic.unwrap_err().downcast_ref::<u32>(), Some(&29));
     }
+}
+
+fn coordinator_tasks_use_the_coordinator() {
+    for coordinator_tasks in [false, true] {
+        let pool = test_pool(2);
+        let mut exec = Exec::new(&pool, 2).unwrap();
+        let coordinator = thread::current().id();
+        let ran_on_coordinator = AtomicBool::new(false);
+        let (started, start) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let ran = &ran_on_coordinator;
+        let stats = run(
+            &mut exec,
+            Options {
+                multi_rank: true,
+                coordinator_tasks,
+                ..Options::default()
+            },
+            move |f| {
+                let x = f.register(0_u32);
+                f.task(Priority::Normal, &[], move |_| {
+                    started.send(()).unwrap();
+                    let _ = released.recv_timeout(Duration::from_millis(200));
+                });
+                start.recv_timeout(Duration::from_secs(5)).unwrap();
+                let out = x.clone();
+                f.task(Priority::Normal, &[x.write()], move |ctx| {
+                    if thread::current().id() == coordinator {
+                        ran.store(true, Relaxed);
+                    }
+                    *ctx.write(&out) += 1;
+                });
+                // With a dedicated coordinator the worker finishes the blocker
+                // first; with coordinator tasks the coordinator runs it at once.
+                assert_eq!(*f.wait(&x), 1);
+                let _ = release.send(());
+            },
+        );
+        assert_eq!(
+            ran_on_coordinator.load(Relaxed),
+            coordinator_tasks,
+            "coordinator_tasks={coordinator_tasks}"
+        );
+        assert_eq!(stats.tasks, 2);
+    }
+}
+
+fn coordinator_tasks_never_join_gangs() {
+    let pool = test_pool(3);
+    let mut exec = Exec::new(&pool, 3).unwrap();
+    let coordinator = thread::current().id();
+    let on_coordinator = AtomicBool::new(false);
+    let on_worker = AtomicBool::new(false);
+    let flag = &on_coordinator;
+    let worker = &on_worker;
+    run(
+        &mut exec,
+        Options {
+            multi_rank: true,
+            coordinator_tasks: true,
+            ..Options::default()
+        },
+        move |f| {
+            let x = f.register(0_u32);
+            let value = x.clone();
+            f.gang(
+                &[x.write()],
+                |_| 2,
+                move |member| {
+                    if thread::current().id() == coordinator {
+                        flag.store(true, Relaxed);
+                    } else {
+                        worker.store(true, Relaxed);
+                    }
+                    if member.index() == 0 {
+                        *member.write(&value) = 1;
+                    }
+                },
+            );
+            assert_eq!(*f.wait(&x), 1);
+        },
+    );
+    assert!(!on_coordinator.load(Relaxed));
+    assert!(on_worker.load(Relaxed));
 }
