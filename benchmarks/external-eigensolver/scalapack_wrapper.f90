@@ -118,6 +118,14 @@ contains
     allocate(gap_d(max(nprow_s * npcol_s, 1)))
     allocate(gap_s(max(nprow_s * npcol_s, 1)))
 
+    work_q_d = 0.0_c_double
+    rwork_q_z = 0.0_c_double
+    work_q_s = 0.0_c_float
+    rwork_q_c = 0.0_c_float
+    work_q_z = (0.0_c_double, 0.0_c_double)
+    work_q_c = (0.0_c_float, 0.0_c_float)
+    iwork_q = 0
+
     select case (scalar_s)
     case (0) ! f64
       call c_f_pointer(a_ptr, a_d, [ld_s, local_cols_s])
@@ -160,7 +168,8 @@ contains
         info = int(iinfo, c_int)
         return
       end if
-      lwork_s = max(int(work_q_s(1)), 1) + 16
+      lwork_s = max(ceiling(dble(work_q_s(1))), 1)
+      lwork_s = lwork_s + max(16, lwork_s / 1000)
       liwork_s = max(int(iwork_q(1)), 1) + 16
       lrwork_s = 0
       allocate(work_s(lwork_s))
@@ -209,8 +218,10 @@ contains
         info = int(iinfo, c_int)
         return
       end if
-      lwork_s = max(int(real(work_q_c(1))), 1) + 16
-      lrwork_s = max(int(rwork_q_c(1)), 1) + 16
+      lwork_s = max(ceiling(dble(real(work_q_c(1)))), 1)
+      lwork_s = lwork_s + max(16, lwork_s / 1000)
+      lrwork_s = max(ceiling(dble(rwork_q_c(1))), 1)
+      lrwork_s = lrwork_s + max(16, lrwork_s / 1000)
       liwork_s = max(int(iwork_q(1)), 1) + 16
       allocate(work_c(lwork_s))
       allocate(rwork_c(lrwork_s))

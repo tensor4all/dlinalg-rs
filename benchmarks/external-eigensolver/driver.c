@@ -613,9 +613,10 @@ static void json_usize(Json *json, const char *key, unsigned long long value) {
     fprintf(json->out, "%llu", value);
 }
 
-static void json_opt_usize(Json *json, const char *key, int present, int value) {
+static void json_opt_int(Json *json, const char *key, int present, int value) {
     if (present) {
-        json_usize(json, key, (unsigned long long)value);
+        json_key(json, key);
+        fprintf(json->out, "%d", value);
     } else {
         json_null(json, key);
     }
@@ -690,7 +691,7 @@ static void write_record(FILE *out, const char *kind, const Sample *sample,
         json_f64(&json, "max_seconds", max);
         json_usize(&json, "sample_count", (unsigned long long)count);
     }
-    json_opt_usize(&json, "info", 1, sample->info);
+    json_opt_int(&json, "info", 1, sample->info);
     json_opt_f64(&json, "value", 1, sample->value);
     json_str(&json, "hostname", meta->hostname);
     json_str(&json, "kernel", meta->kernel);
@@ -737,6 +738,24 @@ static double median_of(double *values, int count) {
     qsort(values, (size_t)count, sizeof(double), compare_double);
     if (count % 2 == 1) return values[count / 2];
     return 0.5 * (values[count / 2 - 1] + values[count / 2]);
+}
+
+static void require_zero_solve_info(int rank, const char *phase, int iteration,
+                                    int info) {
+    int local_abs = info < 0 ? -info : info;
+    int max_abs = 0;
+    MPI_Allreduce(&local_abs, &max_abs, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (max_abs != 0) {
+        if (local_abs != 0) {
+            fprintf(stderr,
+                    "error: ScaLAPACK solve failed during %s %d on rank %d: info %d\n",
+                    phase, iteration, rank, info);
+            fflush(stderr);
+        }
+        MPI_Barrier(MPI_COMM_WORLD);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        exit(1);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -844,6 +863,7 @@ int main(int argc, char **argv) {
         int info = 0;
         cfg.ops->solve(work_a, cfg.generalized ? work_b : template_b, work_z,
                        evals, &info);
+        require_zero_solve_info(rank, "warmup", w + 1, info);
     }
 
     Sample *samples = calloc((size_t)cfg.repeats, sizeof(Sample));
@@ -863,6 +883,7 @@ int main(int argc, char **argv) {
         cfg.ops->solve(work_a, cfg.generalized ? work_b : template_b, work_z,
                        evals, &info);
         double local_elapsed = now_seconds() - start;
+        require_zero_solve_info(rank, "repeat", repeat, info);
         double slowest = 0.0;
         MPI_Allreduce(&local_elapsed, &slowest, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
         if (rank == 0) {
@@ -896,7 +917,10 @@ int main(int argc, char **argv) {
         }
         if (cfg.repeats > 0) {
             double *times = malloc((size_t)cfg.repeats * sizeof(double));
-            if (times == NULL) {
+            double *rank0_times = malloc((size_t)cfg.repeats * sizeof(double));
+            if (times == NULL || rank0_times == NULL) {
+                free(times);
+                free(rank0_times);
                 fprintf(stderr, "error: allocation failed\n");
                 MPI_Abort(MPI_COMM_WORLD, 1);
             }
@@ -904,14 +928,19 @@ int main(int argc, char **argv) {
             double max = samples[0].elapsed_seconds;
             for (int i = 0; i < cfg.repeats; ++i) {
                 times[i] = samples[i].elapsed_seconds;
+                rank0_times[i] = samples[i].elapsed_rank0_seconds;
                 if (times[i] < min) min = times[i];
                 if (times[i] > max) max = times[i];
             }
             double median = median_of(times, cfg.repeats);
+            double rank0_median = median_of(rank0_times, cfg.repeats);
             free(times);
+            free(rank0_times);
             Sample summary = samples[0];
             summary.repeat = 0;
             summary.elapsed_seconds = median;
+            summary.elapsed_rank0_seconds = rank0_median;
+            summary.info = 0;
             write_record(out, "summary", &summary, 1, median, min, max, cfg.repeats,
                          &cfg, world_size, cfg.grid_rows, cfg.grid_cols,
                          ranks_per_node, &meta);

@@ -232,6 +232,8 @@ def compare_summaries(
                 "external": external.get("backend"),
             }
         )
+    external_info = external.get("info")
+    info_ok = external_info == 0
     dlinalg_value = dlinalg.get("value")
     external_value = external.get("value")
     if isinstance(dlinalg_value, (int, float)) and isinstance(
@@ -255,8 +257,10 @@ def compare_summaries(
         speedup = float(dlinalg_seconds) / float(external_seconds)
 
     return {
-        "ok": not mismatches and value_ok,
+        "ok": not mismatches and value_ok and info_ok,
         "settings_mismatches": mismatches,
+        "external_info": external_info,
+        "info_ok": info_ok,
         "tolerance": tolerance,
         "value_dlinalg": dlinalg_value,
         "value_external": external_value,

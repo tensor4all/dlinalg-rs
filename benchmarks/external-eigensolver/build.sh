@@ -229,10 +229,10 @@ if [[ $USE_SYSTEM -eq 0 ]]; then
         echo "+ echo '${SCALAPACK_SHA256}  ${PREFIX}/downloads/scalapack-${SCALAPACK_VERSION}.tar.gz' | sha256sum -c -"
         echo "+ tar -xzf ${PREFIX}/downloads/lapack-${LAPACK_VERSION}.tar.gz -C ${SRC_DIR}"
         echo "+ tar -xzf ${PREFIX}/downloads/scalapack-${SCALAPACK_VERSION}.tar.gz -C ${SRC_DIR}"
-        echo "+ cmake -S ${SRC_DIR}/lapack-${LAPACK_VERSION} -B ${BUILD_DIR}/lapack -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${PREFIX} -DBUILD_TESTING=OFF -DCBLAS=OFF -DLAPACKE=OFF -DCMAKE_Fortran_FLAGS=${FORTRAN_FLAGS}"
+        echo "+ cmake -S ${SRC_DIR}/lapack-${LAPACK_VERSION} -B ${BUILD_DIR}/lapack -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${PREFIX} -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING=OFF -DCBLAS=OFF -DLAPACKE=OFF -DCMAKE_Fortran_FLAGS=${FORTRAN_FLAGS}"
         echo "+ cmake --build ${BUILD_DIR}/lapack -j ${JOBS}"
         echo "+ cmake --install ${BUILD_DIR}/lapack"
-        echo "+ cmake -S ${SRC_DIR}/scalapack-${SCALAPACK_VERSION} -B ${BUILD_DIR}/scalapack -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${PREFIX} -DBUILD_TESTING=OFF -DSCALAPACK_BUILD_TESTS=OFF -DCMAKE_PREFIX_PATH=${PREFIX} -DCMAKE_C_COMPILER=${MPICC} -DCMAKE_Fortran_COMPILER=${MPIF90} -DMPI_C_COMPILER=${MPICC} -DMPI_Fortran_COMPILER=${MPIF90} -DBLAS_LIBRARIES=${LIB_DIR}/libblas.a -DLAPACK_LIBRARIES=${LIB_DIR}/liblapack.a -DCMAKE_Fortran_FLAGS=${FORTRAN_FLAGS}"
+        echo "+ cmake -S ${SRC_DIR}/scalapack-${SCALAPACK_VERSION} -B ${BUILD_DIR}/scalapack -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${PREFIX} -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_TESTING=OFF -DSCALAPACK_BUILD_TESTS=OFF -DCMAKE_PREFIX_PATH=${PREFIX} -DCMAKE_C_COMPILER=${MPICC} -DCMAKE_Fortran_COMPILER=${MPIF90} -DMPI_C_COMPILER=${MPICC} -DMPI_Fortran_COMPILER=${MPIF90} -DBLAS_LIBRARIES=${LIB_DIR}/libblas.a -DLAPACK_LIBRARIES=${LIB_DIR}/liblapack.a -DCMAKE_Fortran_FLAGS=${FORTRAN_FLAGS}"
         echo "+ cmake --build ${BUILD_DIR}/scalapack -j ${JOBS}"
         echo "+ cmake --install ${BUILD_DIR}/scalapack"
     else
@@ -253,12 +253,14 @@ if [[ $USE_SYSTEM -eq 0 ]]; then
         fi
         cmake -S "${SRC_DIR}/lapack-${LAPACK_VERSION}" -B "${BUILD_DIR}/lapack" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_TESTING=OFF -DCBLAS=OFF -DLAPACKE=OFF \
             -DCMAKE_Fortran_FLAGS="$FORTRAN_FLAGS"
         cmake --build "${BUILD_DIR}/lapack" -j "$JOBS"
         cmake --install "${BUILD_DIR}/lapack"
         cmake -S "${SRC_DIR}/scalapack-${SCALAPACK_VERSION}" -B "${BUILD_DIR}/scalapack" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_TESTING=OFF -DSCALAPACK_BUILD_TESTS=OFF \
             -DCMAKE_PREFIX_PATH="$PREFIX" \
             -DCMAKE_C_COMPILER="$MPICC" -DCMAKE_Fortran_COMPILER="$MPIF90" \
@@ -308,13 +310,13 @@ else
     cat > "$INFO_JSON" <<EOF
 {
   "backend": "scalapack",
-  "solver_version": "${SCALAPACK_VERSION_RECORDED}",
-  "solver_library": "${SCALAPACK_LIBRARY_RECORDED}",
-  "lapack_version": "${LAPACK_VERSION_RECORDED}",
-  "blas_version": "${BLAS_VERSION_RECORDED}",
-  "compiler": "${COMPILER_RECORDED}",
-  "packages": "${PACKAGES_RECORDED}",
-  "git_commit": "${GIT_COMMIT}",
+  "solver_version": "$(c_escape "$SCALAPACK_VERSION_RECORDED")",
+  "solver_library": "$(c_escape "$SCALAPACK_LIBRARY_RECORDED")",
+  "lapack_version": "$(c_escape "$LAPACK_VERSION_RECORDED")",
+  "blas_version": "$(c_escape "$BLAS_VERSION_RECORDED")",
+  "compiler": "$(c_escape "$COMPILER_RECORDED")",
+  "packages": "$(c_escape "$PACKAGES_RECORDED")",
+  "git_commit": "$(c_escape "$GIT_COMMIT")",
   "git_dirty": ${GIT_DIRTY}
 }
 EOF

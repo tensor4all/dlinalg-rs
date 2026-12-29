@@ -210,6 +210,16 @@ class CompareTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["value_ok"])
 
+    def test_nonzero_external_info_fails(self):
+        dlinalg = make_summary()
+        for info in (-14, 2):
+            with self.subTest(info=info):
+                external = make_summary(info=info)
+                result = run.compare_summaries(dlinalg, external, 1e-8)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["info_ok"])
+                self.assertEqual(result["external_info"], info)
+
     def test_validation_rejects_missing_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "records.jsonl"
@@ -295,6 +305,7 @@ class BuildScriptTest(unittest.TestCase):
             self.assertIn("8862fc9673acf5f87a474aaa71cd74ae27e9bbeee475dbd7292cec5b8bcbdcf3", proc.stdout)
             self.assertIn("eac9570f8e0ad6f30ce4b963f4f033f0f643e7c3912fc9ee6cd99120675ad48b", proc.stdout)
             self.assertIn("dlinalg-external-scalapack", proc.stdout)
+            self.assertIn("-DCMAKE_INSTALL_LIBDIR=lib", proc.stdout)
             self.assertFalse(prefix.exists())
 
 
