@@ -32,6 +32,14 @@ jobs:
           RUSTDOCFLAGS: '-D warnings'
       - run: cargo build --locked --workspace --profile ci
       - run: cargo test --locked --workspace --profile ci
+      - name: External comparison harness tests (no ScaLAPACK needed)
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: |
+          cc -O2 -std=c11 -Wall -Wextra \
+            benchmarks/external-eigensolver/generator_test.c \
+            benchmarks/external-eigensolver/generator.c -lm -o /tmp/generator_test
+          /tmp/generator_test
+          python3 -m unittest discover -s benchmarks/external-eigensolver -p 'test_*.py'
       - name: Check executor dependency tree
         run: |
           tree=$(cargo tree --locked -p dlinalg-flow --all-features --prefix none)
