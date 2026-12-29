@@ -40,6 +40,9 @@ jobs:
             benchmarks/external-eigensolver/generator.c -lm -o /tmp/generator_test
           /tmp/generator_test
           python3 -m unittest discover -s benchmarks/external-eigensolver -p 'test_*.py'
+      - name: Eigensolver job script tests (no Slurm needed)
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: python3 -m unittest discover -s benchmarks/eigensolver-jobs -p 'test_*.py'
       - name: Check executor dependency tree
         run: |
           tree=$(cargo tree --locked -p dlinalg-flow --all-features --prefix none)
