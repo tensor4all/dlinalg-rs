@@ -60,12 +60,17 @@ harness = false
 required-features = ["mpi"]
 
 [[test]]
+name = "mpi_benchmark"
+harness = false
+required-features = ["mpi"]
+
+[[test]]
 name = "mpi_multiplication"
 harness = false
 required-features = ["mpi"]
 
 [[bench]]
-name = "band_to_tridiag"
+name = "eigensolver"
 harness = false
 required-features = ["mpi"]
 

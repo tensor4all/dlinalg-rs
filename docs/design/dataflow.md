@@ -18,7 +18,7 @@ Not in scope: scheduling across ranks, work stealing between ranks, GPU, `async`
 |---|---|
 | Base | threadteam only. hataori is not used, and the executor has no MPI dependency |
 | Threads | Use the caller's `Exec`; never create a pool |
-| Participant 0 | Coordinator: submission, expansion and all MPI. No computation when more than one rank takes part |
+| Participant 0 | Coordinator: submission, expansion and all MPI. No computation when more than one rank takes part unless `Options::coordinator_tasks` is set; then it also runs normal tasks, never a gang member |
 | Participants 1 to C | Workers: computation only, never MPI |
 | MPI level | `MPI_THREAD_FUNNELED` |
 | Kernels in a task | Sequential (`Par::Seq` in colmat) |
@@ -49,7 +49,7 @@ participant C   task  task  task  task         at least one worker stays outside
 
 pika offers the same as an option (`PIKA_MPI_ENABLE_POOL`, off by default; not created on one rank or with fewer than two threads). Without it, pika's compute threads poll between tasks, and DLA-Future requires `MPI_THREAD_MULTIPLE`.
 
-With a single rank (`Options::multi_rank` false) the coordinator also computes while it waits, unless an operation is in flight or a gang runs.
+With a single rank (`Options::multi_rank` false) the coordinator also computes while it waits, unless an operation is in flight or a gang runs. With several ranks, `Options::coordinator_tasks` (off by default) lets the coordinator run normal tasks as well; it never joins a gang and does not poll MPI while a task runs.
 
 ## 3. Task kinds
 
@@ -202,10 +202,14 @@ Across ranks the blocks are dealt in groups. At a group boundary the first `band
 Measured on one rank with 4 cores pinned via `taskset -c 0-3` on an idle slot (AMD Ryzen AI 9 HX 470, 12 cores, SMT off, `performance` governor, boost enabled, `top` 99.2% idle before launch):
 
 ```sh
-taskset -c 0-3 env DLINALG_B2T_N=4096 DLINALG_B2T_THREADS=4 \
-  DLINALG_B2T_BANDS=16,32,64,128 \
-  cargo bench --locked -p dlinalg --features mpi --bench band_to_tridiag
+cargo build --locked --release -p dlinalg --features mpi --bench eigensolver
+exe=$(find target/release/deps -maxdepth 1 -name 'eigensolver-*' ! -name '*.d' | head -n 1)
+taskset -c 0-3 mpiexec -n 1 "$exe" \
+  --stage band_to_tridiagonal --n 4096 --tile 16 --band 16 --chunk 256 \
+  --coordinator dedicated --threads 4 --repeats 3
 ```
+
+The same program measures the variants of the table: `--serial` for sequential, `--stage thread_per_sweep` for one thread per sweep, and `--chunk <factor * band>` for the task block widths. The table below was measured with the earlier standalone bench target before it was folded into `eigensolver`.
 
 `f64`, order 4096, 4 threads, best of 3 (s). "One thread per sweep" is the semaphore scheme with a lock per `band` columns. "Tasks (default)" uses `max(2 * band, 256)` columns (256 columns at all four band widths); "Tasks (best)" is the fastest tested block width (`factor * band` for `factor` in 1, 2, 4, 8, 16); "Tasks (1 × band)" is the narrowest block width.
 
@@ -285,6 +289,6 @@ Gang-request timing was measured at `328a3f8` on a 16-core Zen5 host (Ryzen AI M
 
 ## 13. Open questions
 
-1. Is losing one core acceptable with few cores per rank? If not, let the coordinator run short tasks as well. The rules of section 6 stay valid as long as it never runs a gang member and its tasks terminate.
+1. Is losing one core acceptable with few cores per rank? `Options::coordinator_tasks` now lets the coordinator run normal tasks as well, and never a gang member; the measurement will decide whether it should be the default. The rules of section 6 stay valid as long as its tasks terminate.
 2. Section 7 does not reach the speed of the semaphore version at narrow bands. Is a resumable task or a cheaper queue worth it there?
 3. How much does copying tiles for communication cost?
