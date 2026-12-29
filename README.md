@@ -29,3 +29,14 @@ mpiexec -n 4 "$exe" \
 ```
 
 The stages are listed by `--help`. Every JSON line carries the matrix size, scalar type, tile size, distribution block size, effective band width, bulge-chasing block widths, coordinator mode, ranks per node, thread count, world size, process grid, hardware facts, CPU-frequency state, compiler/MPI versions and locked dependency versions that produced that number. `--coordinator short-tasks` lets the coordinator run normal tasks as well (never a gang member). `--stage thread_per_sweep` is the one-thread-per-sweep variant of band to tridiagonal and requires one rank; its timing includes building its column blocks. Use `--serial` for the inline sequential baseline.
+
+## External solver comparison
+
+`benchmarks/external-eigensolver/` contains the prepared comparison with an
+external ScaLAPACK build: a separately compiled MPI driver that solves the same
+standard and generalized Hermitian eigenproblems with the same distribution and
+record format, a build script pinned to ScaLAPACK 2.2.0 and LAPACK 3.12.0, and a
+runner that checks the shared settings/hardware record and eigenvalue sums. It
+is not part of the Cargo workspace build, and CI only runs the harness tests
+that need no external libraries; see
+[benchmarks/external-eigensolver/README.md](benchmarks/external-eigensolver/README.md).
