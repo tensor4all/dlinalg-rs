@@ -297,6 +297,16 @@ class PlanTest(unittest.TestCase):
             ),
             mutated(**{"kind": "external", "settings.stage": "reduction_to_band"}),
             mutated(**{"resources.nodes": 2}),
+            mutated(
+                **{
+                    "settings.stage": "hermitian_eigensolver",
+                    "settings.tile": 1,
+                    "settings.block": 1,
+                    "settings.band": True,
+                    "settings.chunk": None,
+                    "settings.distributed": None,
+                }
+            ),
         ]
         for cell in cases:
             with self.assertRaises(ValueError):
@@ -446,6 +456,32 @@ class RunCellTest(unittest.TestCase):
                     self.assertIn("--backend scalapack", proc.stdout)
                     self.assertIn("EXTERNAL_CMD=", proc.stdout)
             self.assertFalse(out_root.exists())
+
+    def test_refuses_output_inside_repository_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            launcher, binary, _ = fake_tools(tmp_path)
+            cell_path = self.make_cell(tmp_path, launcher, "dlinalg")
+            out_dir = REPO / "benchmarks" / "eigensolver-jobs" / "should-not-exist"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HERE / "run_cell.py"),
+                    "--cell",
+                    str(cell_path),
+                    "--dlinalg-binary",
+                    str(binary),
+                    "--out-dir",
+                    str(out_dir),
+                    "--dry-run",
+                ],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("inside the repository checkout", proc.stderr)
+            self.assertNotIn("worker slot", proc.stderr)
+            self.assertFalse(out_dir.exists())
 
     def test_fake_execution_validates_records_and_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

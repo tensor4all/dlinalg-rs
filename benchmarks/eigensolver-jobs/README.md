@@ -60,7 +60,7 @@ git state and the exact commands.
 
 Build the two programs outside the compute allocation (for example on the
 submission host), then stage them on a shared filesystem visible to the compute
-nodes. Do not put results inside the worker slot directory.
+nodes. Do not put results inside the repository checkout.
 
 ```sh
 # dlinalg benchmark binary (PR #41)

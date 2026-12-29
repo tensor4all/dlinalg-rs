@@ -214,10 +214,11 @@ def git_info(repo: pathlib.Path) -> dict[str, Any]:
         except (OSError, subprocess.SubprocessError):
             return "unavailable"
 
+    status = run(["status", "--porcelain"])
     return {
         "commit": run(["rev-parse", "HEAD"]),
         "branch": run(["rev-parse", "--abbrev-ref", "HEAD"]),
-        "dirty": bool(run(["status", "--porcelain"])),
+        "dirty": None if status == "unavailable" else bool(status),
     }
 
 
@@ -654,10 +655,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         out_root = pathlib.Path(os.path.expandvars(args.out_root)).expanduser()
         out_dir = out_root / cell["step"] / cell["cell_id"]
-    if "/projects/workers/" in str(out_dir.resolve()):
+    if out_dir.resolve().is_relative_to(REPO_ROOT):
         die(
-            f"refusing to write results under a worker slot directory: {out_dir}; "
-            "use DLINALG_OUT_ROOT outside the slot"
+            f"refusing to write results inside the repository checkout: {out_dir}; "
+            "use DLINALG_OUT_ROOT outside the checkout"
         )
 
     commands = build_commands(

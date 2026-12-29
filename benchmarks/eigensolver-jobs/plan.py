@@ -233,9 +233,13 @@ def resolve_settings(cell: dict[str, Any]) -> dict[str, Any]:
         derived_band = full_solver_band_size(tile)
         derived_chunk = default_chunk(derived_band)
         derived_distributed = 8192
-        requested_band = settings.get("band")
-        requested_chunk = settings.get("chunk")
-        requested_distributed = settings.get("distributed")
+        requested_band = _optional_positive_int(settings.get("band"), "settings.band")
+        requested_chunk = _optional_positive_int(
+            settings.get("chunk"), "settings.chunk"
+        )
+        requested_distributed = _optional_positive_int(
+            settings.get("distributed"), "settings.distributed"
+        )
         if requested_band is not None and requested_band != derived_band:
             raise ValueError(
                 f"stage {stage} derives band {derived_band} from tile {tile}; "
