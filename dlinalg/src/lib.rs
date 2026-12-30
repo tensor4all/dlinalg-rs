@@ -1,5 +1,8 @@
 //! Distributed dense linear algebra.
 
+// INVARIANT: The planner stays internal until the layout and executor land (#44).
+#[cfg_attr(not(test), allow(dead_code))]
+mod cosma;
 mod distribution;
 mod matrix;
 mod panel;
