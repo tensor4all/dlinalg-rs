@@ -50,12 +50,14 @@ must account for actual local ownership, padding and any extra workspace.
 The executor must check those bounds before communication. MPI internal
 storage and allocator overhead are outside this payload estimate.
 
-The planner also rejects schedules whose final local columns cannot be
-distributed among the ranks sharing them: final `k` must be at least the
+The planner checks the accepted schedule and rejects it if its final local
+columns cannot be distributed among the ranks sharing them: final `k` must be at least the
 product of parallel `n` splits, and final `n` must be at least the larger of
 the products of parallel `m` and `k` splits. This is the final validity check
-from COSMA's strategy and prevents an invalid column ownership plan from
-reaching the executor.
+from COSMA's strategy. Over-budget candidates are replanned before this
+check, so a later sequential split can produce a valid schedule within the
+limit; an invalid schedule that fits the limit is rejected before reaching
+the executor.
 
 ## Verification record
 

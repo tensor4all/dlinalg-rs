@@ -70,6 +70,13 @@ fn rejects_invalid_final_column_distribution() {
 }
 
 #[test]
+fn replans_before_rejecting_invalid_over_budget_candidate() {
+    let result = plan([667, 435, 64_457], 1040, 472_750).unwrap();
+    assert_eq!(result.steps, [S(K, 2), P(K, 161), P(M, 3), P(N, 2)]);
+    assert_eq!(result.peak, 421_822);
+}
+
+#[test]
 fn empty_and_extreme_inputs() {
     assert_eq!(plan([1; 3], 0, 0), Err(PlanError::NoRanks));
     for shape in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {

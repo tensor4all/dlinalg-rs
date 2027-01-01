@@ -105,11 +105,11 @@ pub(crate) fn plan(shape: Shape, ranks: u32, limit: u128) -> Result<Plan, PlanEr
             }
         }
         parallel_steps(local, parallel, &mut steps);
-        if let Some(error) = validity(shape, &steps) {
-            return Err(error);
-        }
         let (peak, traffic) = estimate(shape, active, &steps);
         if peak <= limit {
+            if let Some(error) = validity(shape, &steps) {
+                return Err(error);
+            }
             return Ok(Plan {
                 steps,
                 active,
