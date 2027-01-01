@@ -67,6 +67,12 @@ pub(crate) struct Plan {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PlanError {
     NoRanks,
+    Invalid {
+        local_n: u32,
+        local_k: u32,
+        required_k: u32,
+        required_n: u32,
+    },
     Budget {
         limit: u128,
         smallest_estimate: u128,
@@ -99,6 +105,9 @@ pub(crate) fn plan(shape: Shape, ranks: u32, limit: u128) -> Result<Plan, PlanEr
             }
         }
         parallel_steps(local, parallel, &mut steps);
+        if let Some(error) = validity(shape, &steps) {
+            return Err(error);
+        }
         let (peak, traffic) = estimate(shape, active, &steps);
         if peak <= limit {
             return Ok(Plan {
@@ -118,6 +127,41 @@ pub(crate) fn plan(shape: Shape, ranks: u32, limit: u128) -> Result<Plan, PlanEr
         }
         sequential[axis] *= 2;
         local[axis] /= 2;
+    }
+}
+
+fn validity(shape: Shape, steps: &[Split]) -> Option<PlanError> {
+    let mut local = shape;
+    let mut required_k = 1;
+    let mut required_n_m = 1;
+    let mut required_n_k = 1;
+    for &step in steps {
+        let (axis, parts) = match step {
+            Split::Sequential(axis, parts) => (axis, parts),
+            Split::Parallel(axis, parts) => {
+                match axis {
+                    // A is replicated by parallel n splits.
+                    N => required_k *= parts,
+                    // B is replicated by parallel m splits, and C by k splits.
+                    M => required_n_m *= parts,
+                    K => required_n_k *= parts,
+                    _ => unreachable!(),
+                }
+                (axis, parts)
+            }
+        };
+        local[axis] /= parts;
+    }
+    let required_n = required_n_m.max(required_n_k);
+    if local[K] < required_k || local[N] < required_n {
+        Some(PlanError::Invalid {
+            local_n: local[N],
+            local_k: local[K],
+            required_k,
+            required_n,
+        })
+    } else {
+        None
     }
 }
 
@@ -237,7 +281,8 @@ fn areas(shape: Shape) -> [u128; 3] {
 fn estimate(mut shape: Shape, mut ranks: u32, steps: &[Split]) -> (u128, u128) {
     let full = areas(shape);
     let resident = full.map(|x| x.div_ceil(ranks.into()));
-    let mut buffers = resident.map(|x| [x, 0]);
+    let staging = resident;
+    let mut expansions = [[0u128; 2]; 3];
     let mut traffic = 0;
     let mut copies = [1u128; 3];
     for &step in steps {
@@ -249,10 +294,12 @@ fn estimate(mut shape: Shape, mut ranks: u32, steps: &[Split]) -> (u128, u128) {
                 // Splits on the other axes partition its area exactly.
                 traffic += copies[d] * full[d] * u128::from(p - 1);
                 let expanded = areas(shape)[d].div_ceil(ranks.into());
-                let [large, small] = &mut buffers[d];
-                *small = (*small).max(expanded);
-                if *small > *large {
-                    std::mem::swap(large, small);
+                let [large, small] = &mut expansions[d];
+                if expanded > *small {
+                    *small = expanded;
+                    if *small > *large {
+                        std::mem::swap(large, small);
+                    }
                 }
                 (d, p)
             }
@@ -261,6 +308,9 @@ fn estimate(mut shape: Shape, mut ranks: u32, steps: &[Split]) -> (u128, u128) {
         shape[axis] = shape[axis].div_ceil(parts);
     }
     let scratch = areas(shape).into_iter().sum::<u128>();
-    let peak = resident.iter().sum::<u128>() + buffers.iter().flatten().sum::<u128>() + scratch;
+    let peak = resident.iter().sum::<u128>()
+        + staging.iter().sum::<u128>()
+        + expansions.iter().flatten().sum::<u128>()
+        + scratch;
     (peak, traffic)
 }

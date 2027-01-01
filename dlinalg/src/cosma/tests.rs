@@ -50,6 +50,26 @@ fn tighter_budget_replans_before_communication() {
 }
 
 #[test]
+fn keeps_staging_after_sequential_split() {
+    let shape = [1610, 3919, 6169];
+    let steps = [S(K, 2), P(N, 2), P(K, 2), P(N, 2)];
+    assert_eq!(estimate(shape, 8, &steps).0, 20_982_413);
+}
+
+#[test]
+fn rejects_invalid_final_column_distribution() {
+    assert_eq!(
+        plan([442, 64_616, 495], 3651, u128::MAX),
+        Err(PlanError::Invalid {
+            local_n: 64616 / 323,
+            local_k: 495 / 2,
+            required_k: 323,
+            required_n: 2,
+        })
+    );
+}
+
+#[test]
 fn empty_and_extreme_inputs() {
     assert_eq!(plan([1; 3], 0, 0), Err(PlanError::NoRanks));
     for shape in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {

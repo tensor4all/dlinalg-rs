@@ -36,10 +36,11 @@ Peak counts the following live storage per active rank, rounding up each
 share and using the larger child on uneven splits.
 
 * Resident A, B and C each occupy their area divided by the active count.
-* For each matrix, keep the two largest buffer sizes from its initial
-  redistribution staging share and subsequent expansions. Each expansion
-  uses the current opposite area divided by the child group size. This
-  follows COSMA's buffer reuse model in actual split order.
+* Keep the initial redistribution staging share for every matrix, plus the
+  two largest subsequent expansion buffers. Each expansion uses the current
+  opposite area divided by the child group size. Staging remains live when a
+  sequential split has to revisit a sibling; it is not interchangeable with
+  an expansion buffer.
 * Reserve one local A, B and C at the largest leaf for packing and
   accumulation scratch. Sequential siblings reuse the same storage.
 
@@ -48,6 +49,13 @@ redistribution buffers. Before using it for block-cyclic inputs, the mapper
 must account for actual local ownership, padding and any extra workspace.
 The executor must check those bounds before communication. MPI internal
 storage and allocator overhead are outside this payload estimate.
+
+The planner also rejects schedules whose final local columns cannot be
+distributed among the ranks sharing them: final `k` must be at least the
+product of parallel `n` splits, and final `n` must be at least the larger of
+the products of parallel `m` and `k` splits. This is the final validity check
+from COSMA's strategy and prevents an invalid column ownership plan from
+reaching the executor.
 
 ## Verification record
 
