@@ -1,4 +1,4 @@
-# COSMA planner
+# COSMA planner and layout mapping
 
 The first step of [#44](https://github.com/tensor4all/dlinalg-rs/issues/44)
 keeps planning internal to dlinalg and independent of MPI. The inputs are
@@ -24,6 +24,62 @@ half-open interval at floor(i × length / parts) relative to its start.
 Sequential siblings reuse the rank group. Parallel siblings divide it
 equally. This gives disjoint ownership of multiplication triples. Leaves
 sharing output coordinates across k contribute to the same C.
+
+## Initial layout and inverse mapping
+
+The second step of [#44](https://github.com/tensor4all/dlinalg-rs/issues/44)
+connects a block-cyclic distribution to the initial layout described by
+COSMA's `Mapper::compute_sizes` and `Layout`. The plan retains the original
+shape. For each operand and schedule rank, `Plan::layout` enumerates
+rectangles (buckets) in sequential traversal order. Each rectangle is
+packed by columns immediately after the previous rectangle. Offsets and
+lengths count scalar elements.
+
+| Operand | Rows | Columns | Axis absent from the operand |
+| --- | --- | --- | --- |
+| A | m | k | n |
+| B | k | n | m |
+| C | m | n | k |
+
+A sequential split on a present axis creates separate buckets. Splitting
+an absent axis reuses the same bucket, so sequential k contributions
+share a single initial C. Parallel splits select a branch from the
+schedule rank's position in the current group. For an absent axis, the
+child would need the same rectangle in every group. To store that
+rectangle exactly once before expansion or after reduction, divide its
+**columns** among those groups on the way back up the tree. For nested
+splits the innermost partition happens first. For example, with parallel
+m/2, k/2, m/2 and 13 columns of B, ranks 0, 1, 4 and 5 hold column ranges
+0..3, 6..9, 3..6 and 9..13 respectively for the first half of k.
+
+The iterator computes one rank's buckets on demand using the sequential
+branch index and the rank digits. It takes two passes over the steps per
+bucket and constant extra space. This avoids storing a global table of
+tile owners. `Layout::runs` clips each bucket to locally owned tiles,
+yielding local row ranges, a local column and the corresponding packed
+range. The same runs drive both directions. `pack` and `unpack` copy the
+local contribution when both buffers are accessible. Remote transport
+will need to exchange those contributions. An inactive schedule rank has
+no buckets but may still own grid tiles. Empty products have no transfers.
+
+### Compatibility and limits
+
+The mapping accepts visible block-cyclic rectangles with the logical
+operand dimensions on the caller's grid. Partial tiles, nonzero source
+coordinates, offsets and padded local leading dimensions are supported.
+The caller supplies consistent distributions across ranks and a packed
+buffer of exactly `Layout::len()` elements addressable by `usize`.
+This step excludes transposed storage, conjugation, triangular views,
+arbitrary rank permutations and general redistribution between grids.
+The executor will need to check actual storage against the budget,
+including uneven packed lengths and any transport buffers.
+
+The MPI-free tests simulate all grid coordinates. They check exact
+ownership and packed values before restoring the original distribution
+with a different leading dimension. Small synthetic schedules exercise
+nested splits below the planner's minimum size. Planner-generated cases
+cover sequential reuse, uneven partitions, partially active grids and
+empty products.
 
 ## Cost model
 
