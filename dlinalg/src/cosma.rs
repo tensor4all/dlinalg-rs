@@ -6,10 +6,12 @@
 // All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! CPU GEMM planning only. All sizes and traffic count scalar elements.
+//! CPU GEMM planning and initial layout mapping. All sizes and traffic count scalar elements.
 //! See docs/design/cosma.md for the buffer and redistribution assumptions.
 
 use std::ops::Range;
+
+pub(crate) mod layout;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +29,13 @@ pub(crate) enum Split {
     Parallel(usize, u32),
 }
 
+fn interval(range: &Range<u32>, parts: u32, i: u32) -> Range<u32> {
+    let edge = |j: u32| {
+        range.start + (u64::from(range.end - range.start) * u64::from(j) / u64::from(parts)) as u32
+    };
+    edge(i)..edge(i + 1)
+}
+
 impl Split {
     /// Child domain and contiguous rank group. Sequential children reuse all ranks.
     pub(crate) fn child(
@@ -39,17 +48,11 @@ impl Split {
             Self::Sequential(d, p) | Self::Parallel(d, p) => (d, p),
         };
         assert!(i < parts);
-        let interval = |r: &Range<u32>| {
-            let edge = |j: u32| {
-                r.start + (u64::from(r.end - r.start) * u64::from(j) / u64::from(parts)) as u32
-            };
-            edge(i)..edge(i + 1)
-        };
         let mut child = domain.clone();
-        child[axis] = interval(&domain[axis]);
+        child[axis] = interval(&domain[axis], parts, i);
         let group = match self {
             Self::Sequential(..) => ranks,
-            Self::Parallel(..) => interval(&ranks),
+            Self::Parallel(..) => interval(&ranks, parts, i),
         };
         (child, group)
     }
@@ -57,6 +60,7 @@ impl Split {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
+    shape: Shape,
     pub(crate) steps: Vec<Split>,
     /// Ranks 0..active participate. Empty products have no multiplication work.
     pub(crate) active: u32,
@@ -86,6 +90,7 @@ pub(crate) fn plan(shape: Shape, ranks: u32, limit: u128) -> Result<Plan, PlanEr
     if shape.contains(&0) {
         // Any beta scaling for k=0 belongs to the caller.
         return Ok(Plan {
+            shape,
             steps: vec![],
             active: 0,
             peak: 0,
@@ -111,6 +116,7 @@ pub(crate) fn plan(shape: Shape, ranks: u32, limit: u128) -> Result<Plan, PlanEr
                 return Err(error);
             }
             return Ok(Plan {
+                shape,
                 steps,
                 active,
                 peak,

@@ -83,6 +83,7 @@ fn empty_and_extreme_inputs() {
         assert_eq!(
             plan(shape, 6, 0),
             Ok(Plan {
+                shape,
                 steps: vec![],
                 active: 0,
                 peak: 0,
